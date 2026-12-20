@@ -1,14 +1,18 @@
-//! 音楽 CD の TOC・CD-Text・音声の読み出し。
+//! 音楽 CD の TOC・CD-Text・音声の読み出しとメタデータの取得。
 //! ドライブ列挙、メディア確認、読み出し、音源のオープンは UI スレッドの外で行う。
 
 mod audio;
 mod cd_text;
 mod drive;
+pub mod metadata;
 mod toc;
 
 pub use audio::{ReadStats, open_track_source, open_track_source_with_stats};
 pub use cd_text::{CdText, CdTextTrack, parse_cd_text};
 pub use drive::{CdDrive, list_drives, media_present, read_cd_text, read_toc};
+pub use metadata::{
+    DiscMetadata, DiscTrack, LookupResult, MetadataSource, disc_id, lookup, remember_choice,
+};
 pub use toc::{Toc, TocTrack, parse_toc};
 
 #[derive(Debug, thiserror::Error)]

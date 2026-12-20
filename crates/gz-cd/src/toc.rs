@@ -19,7 +19,7 @@ pub struct TocTrack {
 
 /// 音声の後ろにデータのセッションが続く盤（エンハンスド CD）で、セッションの境目にある
 /// リードアウト・リードイン・プリギャップのセクタ数（6750 + 4500 + 150）。音声としては読めない。
-const SESSION_GAP: u32 = 11_400;
+pub(crate) const SESSION_GAP: u32 = 11_400;
 
 impl Toc {
     /// `tracks[index]` の終わり（次の曲の始まり）の LBA。セッションの境目の空白は含めない。
