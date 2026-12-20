@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "mp4", "symphonia-alac", "wav", "flac"] }
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "mp4", "symphonia-alac", "symphonia-adpcm", "wav", "flac"] }
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 
