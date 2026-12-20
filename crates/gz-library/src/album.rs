@@ -88,7 +88,7 @@ fn text(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn normalize(value: &str) -> String {
+pub(crate) fn normalize(value: &str) -> String {
     let mut folded = String::new();
     for c in value.nfkc() {
         // 大文字を経由して語末の ς や ß も展開する。Unicode の既定の
