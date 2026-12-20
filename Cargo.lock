@@ -1674,6 +1674,7 @@ dependencies = [
  "serde",
  "souvlaki",
  "tempfile",
+ "windows 0.101.0",
 ]
 
 [[package]]

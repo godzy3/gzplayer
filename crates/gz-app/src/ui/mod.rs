@@ -6,18 +6,20 @@ mod cd;
 mod desktop;
 pub mod fonts;
 mod keys;
+mod mini;
 #[cfg(test)]
 mod tests;
 mod theme;
 mod top_bar;
 mod track_list;
+pub mod window;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Rect, Ui, Vec2, ViewportCommand, WindowLevel};
-use gz_audio::{Engine, PlayState};
+use eframe::egui::{self, Rect, Ui, ViewportCommand};
+use gz_audio::PlayState;
 use gz_library::{LibraryIndex, storage::StorageError, user_playlists::UserPlaylists};
 
 use self::browser::{Browser, BrowserAction, LoadState};
@@ -26,21 +28,17 @@ use self::top_bar::{TopAction, TopBar};
 use crate::cd_service::CdService;
 use crate::library_service::{LibraryEvent, LibraryService};
 use crate::persistence::{Persistence, SaveError};
-use crate::player::Player;
-use crate::settings::{AppState, Settings, Tab, WindowRect};
+use crate::player::{PlaybackEngine, Player};
+use crate::settings::{AppState, Settings, Tab};
 
-pub const MIN_WIDTH: f32 = 300.0;
-pub const MIN_HEIGHT: f32 = 200.0;
-pub const MINI_HEIGHT: f32 = top_bar::HEIGHT + 2.0 * theme::MARGIN as f32;
 const FOOTER: f32 = 20.0;
 const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
 const NOTICE_TIME: Duration = Duration::from_secs(5);
 
 pub struct App {
     settings: Settings,
-    mini: bool,
-    window: Option<WindowRect>,
-    full_height: f32,
+    windows: window::Windows,
+    mini: mini::Mini,
     top: TopBar,
     browser: Browser,
     cd: cd::CdTab,
@@ -62,7 +60,7 @@ impl App {
         dir: Option<PathBuf>,
         settings: Settings,
         state: AppState,
-        engine: Option<Engine>,
+        engine: Option<Box<dyn PlaybackEngine>>,
         playlists: Result<UserPlaylists, StorageError>,
     ) -> Self {
         theme::install(ctx);
@@ -71,7 +69,7 @@ impl App {
             Arc::new(move || ctx.request_repaint())
         };
         let engine_failed = engine.is_none();
-        if let Some(engine) = &engine {
+        if let Some(engine) = engine.as_deref() {
             let wake = Arc::clone(&wake);
             engine.set_waker(Box::new(move || wake()));
         }
@@ -80,9 +78,8 @@ impl App {
         let playlists_writable = playlists.is_ok();
         let mut app = Self {
             settings,
-            mini: state.mini_mode,
-            full_height: normal_height(state.window.as_ref()),
-            window: state.window,
+            windows: window::Windows::new(&state),
+            mini: mini::Mini::default(),
             top: TopBar::default(),
             browser: Browser::new(state.tab, playlists.unwrap_or_default()),
             cd: cd::CdTab::default(),
@@ -178,9 +175,10 @@ impl App {
             volume: self.player.volume(),
             queue: self.player.saved_queue(),
             position_ms: top_bar::ms(self.player.saved_position()),
-            window: self.window.clone(),
+            window: self.windows.normal.clone(),
+            mini_position: self.windows.mini_position,
             tab: self.browser.tab(),
-            mini_mode: self.mini,
+            mini_mode: self.windows.mini,
         }
     }
 
@@ -196,71 +194,41 @@ impl App {
         }
     }
 
-    fn remember_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let Some(window) = frame.winit_window() else {
-            return;
-        };
-        let Ok(pos) = window.outer_position() else {
-            return;
-        };
-        if let Some(rect) = ctx.input(|input| input.viewport().inner_rect)
-            && rect.width() >= MIN_WIDTH - 1.0
-        {
-            if !self.mini && rect.height() >= MIN_HEIGHT {
-                self.full_height = rect.height();
-            }
-            self.window = Some(WindowRect {
-                x: pos.x as f32,
-                y: pos.y as f32,
-                width: rect.width(),
-                height: self.full_height,
-            });
-        }
-    }
-
-    fn toggle_mini(&mut self, ctx: &egui::Context) {
-        self.mini = !self.mini;
+    fn switch_window_mode(&mut self, ctx: &egui::Context) {
         ctx.memory_mut(|memory| memory.surrender_focus(Browser::search_id()));
-        let width = self
-            .window
-            .as_ref()
-            .map_or(MIN_WIDTH, |window| window.width.max(MIN_WIDTH));
-        let min = if self.mini { MINI_HEIGHT } else { MIN_HEIGHT };
-        let height = if self.mini {
-            MINI_HEIGHT
-        } else {
-            self.full_height
-        };
-        ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
-        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(MIN_WIDTH, min)));
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(width, height)));
-        ctx.send_viewport_cmd(ViewportCommand::Resizable(!self.mini));
+        self.windows.switch(ctx, &self.settings);
+        self.mini = mini::Mini::default();
+        if let Some(persistence) = &self.persistence {
+            persistence.schedule(self.snapshot());
+        }
     }
 
     fn top_action(&mut self, ctx: &egui::Context, action: TopAction) {
         match action {
             TopAction::OpenAlbum(id) => {
-                if self.mini {
-                    self.toggle_mini(ctx);
-                }
                 if let Some(index) = &self.library {
                     self.browser.open_album(index, id);
                 }
             }
             TopAction::PickLibrary => self.pick_library(ctx),
             TopAction::Reload => self.reload(ctx),
-            TopAction::ToggleMini => self.toggle_mini(ctx),
-            TopAction::ToggleAlwaysOnTop => {
-                self.settings.always_on_top = !self.settings.always_on_top;
-                let level = if self.settings.always_on_top {
-                    WindowLevel::AlwaysOnTop
-                } else {
-                    WindowLevel::Normal
-                };
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
-                self.save_settings(ctx);
-            }
+            TopAction::ToggleMini => self.switch_window_mode(ctx),
+            TopAction::ToggleAlwaysOnTop => self.toggle_pin(ctx),
         }
+    }
+
+    fn toggle_pin(&mut self, ctx: &egui::Context) {
+        let pinned = if self.windows.mini {
+            &mut self.settings.mini_always_on_top
+        } else {
+            &mut self.settings.always_on_top
+        };
+        *pinned = !*pinned;
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(window::level(
+            self.windows.mini,
+            &self.settings,
+        )));
+        self.save_settings(ctx);
     }
 
     fn save_settings(&mut self, ctx: &egui::Context) {
@@ -313,7 +281,7 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.remember_window(ctx, frame);
+        self.windows.update(ctx, frame);
         self.player.poll();
         self.library_events(ctx);
         if self.cd.poll(&mut self.player) {
@@ -365,7 +333,7 @@ impl eframe::App for App {
         {
             self.notice = None;
         }
-        if self.player.state() == PlayState::Playing {
+        if !self.windows.mini && self.player.state() == PlayState::Playing {
             ctx.request_repaint_after(REPAINT_INTERVAL);
         }
         self.schedule_save();
@@ -375,20 +343,32 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let focused = self.browser.editing_name()
             || ctx.memory(|memory| memory.has_focus(Browser::search_id()));
-        let keys = keys::read(&ctx, self.mini, focused, &mut self.player);
+        let keys = keys::read(&ctx, self.windows.mini, focused, &mut self.player);
         if keys.toggle_mini {
-            self.toggle_mini(&ctx);
+            self.switch_window_mode(&ctx);
+        }
+        if self.windows.mini {
+            match self
+                .mini
+                .show(ui, &mut self.player, self.settings.mini_always_on_top)
+            {
+                Some(mini::Action::Normal) => self.switch_window_mode(&ctx),
+                Some(mini::Action::Pin) => self.toggle_pin(&ctx),
+                None => {}
+            }
+            self.schedule_save();
+            return;
         }
         egui::Frame::central_panel(ui.style())
             .inner_margin(egui::Margin::same(theme::MARGIN))
             .show(ui, |ui| {
                 if let Some(action) =
                     self.top
-                        .show(ui, &mut self.player, self.mini, self.settings.always_on_top)
+                        .show(ui, &mut self.player, self.settings.always_on_top)
                 {
                     self.top_action(&ctx, action);
                 }
-                if !self.mini && ui.available_height() >= FOOTER {
+                if !self.windows.mini && ui.available_height() >= FOOTER {
                     let area = ui.available_rect_before_wrap();
                     let split = (area.bottom() - FOOTER).max(area.top());
                     let body = Rect::from_min_max(area.min, egui::pos2(area.right(), split));
@@ -435,7 +415,7 @@ impl eframe::App for App {
                     ui.advance_cursor_after_rect(area);
                 }
             });
-        if self.player.state() == PlayState::Playing {
+        if !self.windows.mini && self.player.state() == PlayState::Playing {
             ctx.request_repaint_after(REPAINT_INTERVAL);
         }
         self.schedule_save();
@@ -458,11 +438,4 @@ impl App {
             persistence.finish(self.snapshot());
         }
     }
-}
-
-pub fn normal_height(window: Option<&WindowRect>) -> f32 {
-    window
-        .filter(|window| window.height.is_finite())
-        .map_or(540.0, |window| window.height)
-        .max(MIN_HEIGHT)
 }

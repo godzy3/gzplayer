@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gz_audio::{
-    Command, Engine, Event, ItemId, PlayQueue, PlayState, PrevAction, RepeatMode, SourceSpec,
-    Status,
+    Command, Engine, Event, ItemId, PlayQueue, PlayState, PrevAction, RepeatMode, SPECTRUM_SAMPLES,
+    SourceSpec, Status,
 };
 use gz_library::LibraryIndex;
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,10 @@ pub trait PlaybackEngine {
     fn send(&self, command: Command);
     fn try_recv(&self) -> Option<Event>;
     fn status(&self) -> Status;
+    fn set_waker(&self, _wake: Box<dyn Fn() + Send>) {}
+    fn spectrum(&self, _id: ItemId, _samples: &mut [f32; SPECTRUM_SAMPLES]) -> Option<u32> {
+        None
+    }
 }
 
 impl PlaybackEngine for Engine {
@@ -73,6 +77,36 @@ impl PlaybackEngine for Engine {
 
     fn status(&self) -> Status {
         self.status()
+    }
+
+    fn set_waker(&self, wake: Box<dyn Fn() + Send>) {
+        self.set_waker(wake);
+    }
+
+    fn spectrum(&self, id: ItemId, samples: &mut [f32; SPECTRUM_SAMPLES]) -> Option<u32> {
+        self.spectrum(id, samples)
+    }
+}
+
+impl PlaybackEngine for Box<dyn PlaybackEngine> {
+    fn send(&self, command: Command) {
+        (**self).send(command);
+    }
+
+    fn try_recv(&self) -> Option<Event> {
+        (**self).try_recv()
+    }
+
+    fn status(&self) -> Status {
+        (**self).status()
+    }
+
+    fn set_waker(&self, wake: Box<dyn Fn() + Send>) {
+        (**self).set_waker(wake);
+    }
+
+    fn spectrum(&self, id: ItemId, samples: &mut [f32; SPECTRUM_SAMPLES]) -> Option<u32> {
+        (**self).spectrum(id, samples)
     }
 }
 
@@ -127,7 +161,7 @@ struct Reservation {
     failed: bool,
 }
 
-pub struct Player<E = Engine> {
+pub struct Player<E = Box<dyn PlaybackEngine>> {
     engine: Option<E>,
     index: Option<Arc<LibraryIndex>>,
     discs: HashMap<char, (Arc<Disc>, Option<gz_cd::DiscMetadata>)>,
@@ -193,6 +227,10 @@ impl<E: PlaybackEngine> Player<E> {
 
     pub fn state(&self) -> PlayState {
         self.state
+    }
+
+    pub fn spectrum(&self, samples: &mut [f32; SPECTRUM_SAMPLES]) -> Option<u32> {
+        self.engine.as_ref()?.spectrum(self.active_id()?, samples)
     }
 
     pub fn position(&self) -> Duration {
