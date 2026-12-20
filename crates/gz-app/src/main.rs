@@ -1,5 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// UI（#7）から使うまでの間だけ許す
+#[allow(dead_code)]
+mod settings;
+
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {

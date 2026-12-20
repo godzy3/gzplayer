@@ -1492,6 +1492,10 @@ name = "gz-app"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "gz-audio",
+ "gz-library",
+ "serde",
+ "tempfile",
 ]
 
 [[package]]
@@ -1522,6 +1526,8 @@ dependencies = [
  "percent-encoding",
  "plist",
  "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "unicode-normalization",
 ]

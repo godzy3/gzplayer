@@ -358,6 +358,20 @@ impl<T: Clone + PartialEq> PlayQueue<T> {
         self.items.is_empty()
     }
 
+    /// 不変条件（ファイル冒頭）を満たすか。保存したファイルから戻した値の検証に使う
+    pub fn is_consistent(&self) -> bool {
+        let n = self.items.len();
+        let mut seen = vec![false; n];
+        let permutation = self.order.len() == n
+            && self
+                .order
+                .iter()
+                .all(|&i| i < n && !std::mem::replace(&mut seen[i], true));
+        permutation
+            && self.cursor.map_or(n == 0, |c| c < n)
+            && (self.shuffle || self.order.iter().enumerate().all(|(i, &o)| i == o))
+    }
+
     /// 全ての曲を消す（`shuffle` / `repeat` の設定は残す）
     pub fn clear(&mut self) {
         self.items.clear();

@@ -11,3 +11,9 @@ path = "src/main.rs"
 
 [dependencies]
 eframe = "0.38.1"
+gz-audio = { version = "0.1.0", path = "../gz-audio" }
+gz-library = { version = "0.1.0", path = "../gz-library" }
+serde = { version = "1.0.230", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
