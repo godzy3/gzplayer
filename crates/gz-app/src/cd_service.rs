@@ -72,6 +72,7 @@ pub enum Event {
 enum Request {
     Result(char, Weak<Disc>, Vec<DiscMetadata>),
     Remember(Toc, DiscMetadata),
+    LookUpAgain(char),
     Stop,
 }
 
@@ -162,6 +163,19 @@ impl CdService {
                                 report(Event::SaveFailed);
                             }
                         }
+                        Ok(Request::LookUpAgain(drive)) => {
+                            if let Some(DriveState::Audio(disc)) = states.get(&drive)
+                                && jobs
+                                    .send(Job {
+                                        drive,
+                                        disc: Arc::downgrade(disc),
+                                        text: None,
+                                    })
+                                    .is_err()
+                            {
+                                report(Event::Metadata(drive, Arc::clone(disc), Vec::new()));
+                            }
+                        }
                         Ok(Request::Result(drive, disc, candidates)) => {
                             if let Some(DriveState::Audio(current)) = states.get(&drive)
                                 && disc.ptr_eq(&Arc::downgrade(current))
@@ -190,6 +204,11 @@ impl CdService {
         if let Ok(mut current) = self.library.lock() {
             *current = Some(index);
         }
+    }
+
+    /// 曲名が見つからなかった CD を、もう一度調べる。
+    pub fn look_up_again(&self, drive: char) {
+        let _ = self.requests.send(Request::LookUpAgain(drive));
     }
 
     pub fn remember(&self, disc: &Disc, choice: DiscMetadata) {
