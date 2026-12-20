@@ -1,11 +1,13 @@
-//! CD-Text、MusicBrainz、iTunes ライブラリから盤と曲の情報を探す。
+//! 起動中の iTunes、CD-Text、MusicBrainz、iTunes ライブラリから盤と曲の情報を探す。
 
+mod itunes;
 mod musicbrainz;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gz_library::storage::{StorageError, load_or_default, save_atomic};
@@ -17,6 +19,8 @@ use crate::{CdText, Toc, TocTrack, toc::SESSION_GAP};
 
 const CACHE_FILE: &str = "cd_cache.json";
 static CACHE_LOCK: Mutex<()> = Mutex::new(());
+/// ほかで見つからないとき、iTunes が曲名を調べ終えるのを待つ長さ。
+const ITUNES_WAIT: Duration = Duration::from_secs(20);
 type Cache = BTreeMap<String, Vec<DiscMetadata>>;
 
 /// メタデータの取得元。
@@ -24,6 +28,8 @@ type Cache = BTreeMap<String, Vec<DiscMetadata>>;
 pub enum MetadataSource {
     CdText,
     MusicBrainz,
+    /// 起動中の iTunes が表示している曲名。
+    ITunes,
     ITunesLibrary,
     None,
 }
@@ -91,14 +97,34 @@ pub fn lookup(
     library: Option<(&[Album], &HashMap<TrackId, &Track>)>,
     cache_dir: &Path,
 ) -> LookupResult {
-    lookup_with(toc, cd_text, library, cache_dir, musicbrainz::fetch)
+    lookup_sources(
+        toc,
+        cd_text,
+        library,
+        cache_dir,
+        |audio, wait| itunes::lookup(toc, audio, wait),
+        musicbrainz::fetch,
+    )
 }
 
+/// この PC の iTunes に触れずに照会する。
+#[cfg(test)]
 fn lookup_with(
     toc: &Toc,
     cd_text: Option<&CdText>,
     library: Option<(&[Album], &HashMap<TrackId, &Track>)>,
     cache_dir: &Path,
+    fetch: impl FnOnce(&str) -> Result<Option<Vec<u8>>, musicbrainz::Error>,
+) -> LookupResult {
+    lookup_sources(toc, cd_text, library, cache_dir, |_, _| None, fetch)
+}
+
+fn lookup_sources(
+    toc: &Toc,
+    cd_text: Option<&CdText>,
+    library: Option<(&[Album], &HashMap<TrackId, &Track>)>,
+    cache_dir: &Path,
+    mut itunes: impl FnMut(&[&TocTrack], Duration) -> Option<DiscMetadata>,
     fetch: impl FnOnce(&str) -> Result<Option<Vec<u8>>, musicbrainz::Error>,
 ) -> LookupResult {
     let mut warnings = Vec::new();
@@ -123,7 +149,10 @@ fn lookup_with(
         };
     }
 
-    let candidates = if let Some(text) = cd_text.and_then(|text| from_cd_text(text, &audio)) {
+    // 利用者が見ている名前と揃うので、iTunes の表示を最優先にする。
+    let mut candidates = if let Some(found) = itunes(&audio, Duration::ZERO) {
+        vec![found]
+    } else if let Some(text) = cd_text.and_then(|text| from_cd_text(text, &audio)) {
         vec![text]
     } else {
         let online = fetch(&id).and_then(|body| match body {
@@ -147,13 +176,16 @@ fn lookup_with(
     };
 
     if candidates.is_empty() {
+        candidates.extend(itunes(&audio, ITUNES_WAIT));
+    }
+    if candidates.is_empty() {
         return LookupResult {
             candidates: vec![empty_metadata(&audio)],
             warnings,
         };
     }
 
-    if warnings.is_empty() {
+    if warnings.is_empty() || candidates[0].source == MetadataSource::ITunes {
         let _guard = CACHE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let mut cache: Cache = load_or_default(&path);
         if let Some(existing) = cache.get(&id).filter(|candidates| !candidates.is_empty()) {

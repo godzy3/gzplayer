@@ -1,6 +1,6 @@
 # gzplayer 設計
 
-**結論**: iTunes の `iTunes Music Library.xml` を読む、Windows 用の小さなミュージックプレイヤーとして作る。Rust + egui（eframe）+ rodio（symphonia）で書く。アルバムは**アルバム名を最優先**にまとめ、同じ名前の別アルバムはトラック番号が重なるかどうかで分ける。CD は Win32 の IOCTL で直接読み、曲名などは CD-Text → MusicBrainz → iTunes ライブラリとの曲長照合の順で探す。
+**結論**: iTunes の `iTunes Music Library.xml` を読む、Windows 用の小さなミュージックプレイヤーとして作る。Rust + egui（eframe）+ rodio（symphonia）で書く。アルバムは**アルバム名を最優先**にまとめ、同じ名前の別アルバムはトラック番号が重なるかどうかで分ける。CD は Win32 の IOCTL で直接読み、曲名などは 起動中の iTunes → CD-Text → MusicBrainz → iTunes ライブラリとの曲長照合の順で探す。
 
 ## 実データ（2026-12-20 時点の作者のライブラリ）
 - 9,216 曲、ほぼ AAC。ALAC 45、MP3 26、WAV 1、保護 AAC 16（再生できない）、インターネットストリーム 2
@@ -46,9 +46,11 @@ UI とエンジンは channel だけでつなぐ。UI スレッドで I/O やデ
 
 ## CD
 - `\\.\X:` を開き、`IOCTL_CDROM_READ_TOC_EX`（TOC と CD-Text）と `IOCTL_CDROM_RAW_READ`（CDDA）を使う。44.1kHz / 16bit / ステレオの rodio Source にする。読み出しは別スレッドで先読みする
-- メタデータは CD-Text → MusicBrainz（Disc ID で照会。User-Agent は `gzplayer/<ver> ( https://github.com/godzy3/gzplayer )`、1 秒に 1 回まで）→ iTunes ライブラリとの曲長照合（曲数と各曲の長さが ±2 秒以内）の順で探し、結果をキャッシュする
+- メタデータは 起動中の iTunes → CD-Text → MusicBrainz（Disc ID で照会。User-Agent は `gzplayer/<ver> ( https://github.com/godzy3/gzplayer )`、1 秒に 1 回まで）→ iTunes ライブラリとの曲長照合（曲数と各曲の長さが ±2 秒以内）の順で探し、結果をキャッシュする
+- iTunes の曲名は COM で読むだけにする。日本の盤は CD-Text も MusicBrainz の登録も無いことが多く、iTunes（Gracenote）だけが知っている場合がある。iTunes が起動していなければ使わず、勝手に起動しない。曲数と長さが合うときだけ採用し、iTunes が調べている途中なら最大 20 秒待つ
+- `cargo run -p gz-cd --example probe` で、入っている CD の目次と曲名の照会結果を表示する
 - CD の次の曲は、前の曲が終わってから開く。先に開くと 1 台のドライブを 2 か所から読むことになり、音が途切れうるため。曲間が少し空くのと引き換え
-- 実物の CD では未確認（#15）。開発機に光学ドライブが無く、偽のドライブで挿入・曲名・キュー・取り出しを確かめた
+- 実物の CD では、目次と曲名の取得を確認した。再生・曲間・取り出しの確認は #15
 
 ## 代替案
 | 案 | 却下理由 |
@@ -56,7 +58,7 @@ UI とエンジンは channel だけでつなぐ。UI スレッドで I/O やデ
 | フォルダでまとめる | iTunes がコンピレーションのフォルダを分けてしまう |
 | アルバムアーティストでまとめる | 76% の曲で空欄 |
 | `.itl` を直接読む | 非公開の暗号化形式。XML で足りる |
-| iTunes COM API で書き戻す | Store 版での動作が不確かで、要件にない |
+| iTunes COM API でライブラリに書き戻す | Store 版での動作が不確かで、要件にない |
 | CD を MCI で再生する | ドライブが直接音を出すので、シークや音量を本体と揃えられない |
 | CD を gnudb で調べる | 問い合わせにメールアドレスが要る |
 

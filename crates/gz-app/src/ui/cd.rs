@@ -207,6 +207,15 @@ impl CdTab {
         }
         if drive.looking_up {
             theme::label(ui, "曲名を調べています…", SMALL, SECONDARY);
+        } else if metadata.is_none_or(|meta| meta.source == MetadataSource::None)
+            && ui
+                .button("曲名を調べ直す")
+                .on_hover_text("iTunes を開いておくと、iTunes の曲名を使えます")
+                .clicked()
+            && let Some(service) = &self.service
+        {
+            service.look_up_again(letter);
+            drive.looking_up = true;
         }
         let rows = Rows::new(
             tracks
@@ -298,6 +307,7 @@ fn header(ui: &mut Ui, metadata: Option<&DiscMetadata>, count: usize, total: u64
     if let Some(source) = metadata.and_then(|meta| match meta.source {
         MetadataSource::CdText => Some("CD-Text"),
         MetadataSource::MusicBrainz => Some("MusicBrainz"),
+        MetadataSource::ITunes => Some("iTunes"),
         MetadataSource::ITunesLibrary => Some("iTunes ライブラリ"),
         MetadataSource::None => None,
     }) {
