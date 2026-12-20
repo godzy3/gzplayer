@@ -1,24 +1,76 @@
 //! 一覧の行の描画と曲のコンテキストメニュー。
 
-use eframe::egui::{self, FontId, Pos2, Rect, Ui, Vec2};
+use eframe::egui::{self, FontId, Pos2, Rect, Ui, Vec2, WidgetInfo, accesskit::Role};
 use egui_phosphor::regular as icon;
 use gz_library::{LibraryIndex, TrackId};
 
+use gz_library::user_playlists::UserPlaylists;
+
+use super::super::browser::playlists::{self, PlaylistRef};
 use super::super::theme::{self, ACCENT, BODY, DISABLED, SECONDARY, SMALL, TEXT};
 use super::{ListAction, Row, TrackSubtitle};
 use crate::player::PlayItem;
 
 pub(super) fn paint_row(
-    ui: &Ui,
+    ui: &mut Ui,
     index: &LibraryIndex,
     row: &Row,
     response: egui::Response,
     i: usize,
     playing: Option<TrackId>,
+    lists: &UserPlaylists,
 ) -> Option<ListAction> {
     let rect = response.rect.shrink2(Vec2::new(6.0, 0.0));
     let mut action = None;
     let tooltip = match row {
+        Row::UserHeading => {
+            let button = Rect::from_min_max(Pos2::new(rect.right() - 26.0, rect.top()), rect.max);
+            let label = Rect::from_min_max(rect.min, Pos2::new(button.left(), rect.bottom()));
+            theme::paint_text(
+                ui,
+                label,
+                "自作",
+                FontId::proportional(SMALL),
+                SECONDARY,
+                false,
+            );
+            let plus = ui.interact(
+                button,
+                response.id.with("new-playlist"),
+                egui::Sense::click(),
+            );
+            plus.widget_info(|| WidgetInfo::labeled(Role::Button, true, "新規プレイリスト"));
+            theme::paint_button_icon(ui, button, &plus, icon::PLUS, 13.0, false);
+            if plus.on_hover_text("新規プレイリスト").clicked() {
+                action = Some(ListAction::CreatePlaylist);
+            }
+            None
+        }
+        Row::NewPlaylist => None,
+        Row::UserPlaylist(id) => {
+            let list = lists.get(*id)?;
+            response.widget_info(|| WidgetInfo::labeled(Role::ListItem, true, &list.name));
+            let target = PlaylistRef::User(*id);
+            if let Some(command) = playlists::menu(&response, target, true) {
+                action = Some(ListAction::Playlist(target, command));
+            }
+            let count = format!("{} 曲", list.tracks.len());
+            text_lines(ui, rect, &list.name, None, TEXT, SECONDARY, &count)
+                .then(|| list.name.clone())
+        }
+        Row::MissingTrack(_) => {
+            response.widget_info(|| WidgetInfo::labeled(Role::ListItem, true, "見つからない曲"));
+            theme::paint_text(
+                ui,
+                rect,
+                "見つからない曲",
+                FontId::proportional(BODY),
+                DISABLED,
+                false,
+            );
+            response.context_menu(|ui| remove_menu(ui, i, &mut action));
+            None
+        }
         Row::Album(id) => {
             let album = &index.albums()[*id];
             let subtitle = album.year.map_or_else(
@@ -49,6 +101,11 @@ pub(super) fn paint_row(
             folder,
         } => {
             let playlist = &index.playlists()[*id];
+            response.widget_info(|| WidgetInfo::labeled(Role::ListItem, true, &playlist.name));
+            let target = PlaylistRef::ITunes(*id);
+            if !folder && let Some(command) = playlists::menu(&response, target, true) {
+                action = Some(ListAction::Playlist(target, command));
+            }
             let indent = (*depth as f32 * 12.0).min(rect.width() * 0.35);
             let rect = Rect::from_min_max(rect.min + Vec2::new(indent, 0.0), rect.max);
             let count = if *folder {
@@ -73,8 +130,10 @@ pub(super) fn paint_row(
             id,
             numbered,
             subtitle,
+            position,
         } => {
             let track = index.track(*id)?;
+            response.widget_info(|| WidgetInfo::labeled(Role::ListItem, true, &track.name));
             let artist = track.artist.as_deref().unwrap_or("アーティスト不明");
             let subtitle = match subtitle {
                 TrackSubtitle::None => None,
@@ -144,11 +203,6 @@ pub(super) fn paint_row(
                             next: false,
                         },
                     ),
-                    (
-                        "アルバムを開く",
-                        index.album_of(*id).is_some(),
-                        ListAction::OpenAlbum(*id),
-                    ),
                 ] {
                     if ui
                         .add_enabled(enabled, egui::Button::new(label))
@@ -159,6 +213,40 @@ pub(super) fn paint_row(
                         action = Some(operation);
                         ui.close();
                     }
+                }
+                ui.menu_button("プレイリストに追加", |ui| {
+                    for list in lists.list() {
+                        if ui.button(&list.name).clicked() {
+                            action = Some(ListAction::AddToPlaylist {
+                                row: i,
+                                target: Some(list.id),
+                            });
+                        }
+                    }
+                    if ui.button("新規…").clicked() {
+                        action = Some(ListAction::AddToPlaylist {
+                            row: i,
+                            target: None,
+                        });
+                    }
+                    if matches!(action, Some(ListAction::AddToPlaylist { .. })) {
+                        egui::Popup::close_all(ui.ctx());
+                    }
+                });
+                if position.is_some() {
+                    remove_menu(ui, i, &mut action);
+                }
+                if ui
+                    .add_enabled(
+                        index.album_of(*id).is_some(),
+                        egui::Button::new("アルバムを開く"),
+                    )
+                    .on_disabled_hover_text("この操作は使えません")
+                    .on_hover_text("アルバムを開く")
+                    .clicked()
+                {
+                    action = Some(ListAction::OpenAlbum(*id));
+                    ui.close();
                 }
                 if track.artist.is_some()
                     && ui
@@ -208,6 +296,13 @@ pub(super) fn paint_row(
         response.on_hover_text(text);
     }
     action
+}
+
+fn remove_menu(ui: &mut Ui, row: usize, action: &mut Option<ListAction>) {
+    if ui.button("プレイリストから外す").clicked() {
+        *action = Some(ListAction::RemoveTracks(row));
+        ui.close();
+    }
 }
 
 fn text_lines(

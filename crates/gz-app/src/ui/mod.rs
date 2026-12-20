@@ -17,13 +17,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Rect, Ui, Vec2, ViewportCommand, WindowLevel};
 use gz_audio::{Engine, PlayState};
-use gz_library::LibraryIndex;
+use gz_library::{LibraryIndex, storage::StorageError, user_playlists::UserPlaylists};
 
 use self::browser::{Browser, BrowserAction, LoadState};
 use self::desktop::{Desktop, DesktopEvent};
 use self::top_bar::{TopAction, TopBar};
 use crate::library_service::{LibraryEvent, LibraryService};
-use crate::persistence::Persistence;
+use crate::persistence::{Persistence, SaveError};
 use crate::player::Player;
 use crate::settings::{AppState, Settings, WindowRect};
 
@@ -47,7 +47,8 @@ pub struct App {
     load_state: LoadState,
     persistence: Option<Persistence>,
     persisted_revision: u64,
-    notice: Option<(&'static str, Instant)>,
+    playlists_writable: bool,
+    notice: Option<(String, Instant)>,
     desktop: Desktop,
 }
 
@@ -58,6 +59,7 @@ impl App {
         settings: Settings,
         state: AppState,
         engine: Option<Engine>,
+        playlists: Result<UserPlaylists, StorageError>,
     ) -> Self {
         theme::install(ctx);
         let wake: Arc<dyn Fn() + Send + Sync> = {
@@ -71,19 +73,21 @@ impl App {
         }
         let library_service = LibraryService::spawn(dir.clone(), Arc::clone(&wake)).ok();
         let persistence = dir.and_then(|dir| Persistence::spawn(dir, wake).ok());
+        let playlists_writable = playlists.is_ok();
         let mut app = Self {
             settings,
             mini: state.mini_mode,
             full_height: normal_height(state.window.as_ref()),
             window: state.window,
             top: TopBar::default(),
-            browser: Browser::new(state.tab),
+            browser: Browser::new(state.tab, playlists.unwrap_or_default()),
             player: Player::new(engine, state.queue, state.volume, state.position_ms),
             library: None,
             library_service,
             load_state: LoadState::Missing,
             persistence,
             persisted_revision: 0,
+            playlists_writable,
             notice: None,
             desktop: Desktop::new(),
         };
@@ -94,6 +98,9 @@ impl App {
             app.notify(ctx, "再生エンジンを起動できません");
         }
         app.reload(ctx);
+        if !playlists_writable {
+            app.notify(ctx, "自作プレイリストを読み込めませんでした");
+        }
         app
     }
 
@@ -139,8 +146,8 @@ impl App {
         }
     }
 
-    fn notify(&mut self, ctx: &egui::Context, text: &'static str) {
-        self.notice = Some((text, Instant::now() + NOTICE_TIME));
+    fn notify(&mut self, ctx: &egui::Context, text: impl Into<String>) {
+        self.notice = Some((text.into(), Instant::now() + NOTICE_TIME));
         ctx.request_repaint_after(NOTICE_TIME);
     }
 
@@ -267,7 +274,7 @@ impl App {
                 .max_rect(rect),
         );
         footer.horizontal_centered(|ui| {
-            if let Some((message, _)) = self.notice {
+            if let Some((message, _)) = &self.notice {
                 theme::label(ui, message, theme::SMALL, theme::SECONDARY);
             } else if self.library.is_some() {
                 let (count, duration) = self.browser.summary();
@@ -300,16 +307,29 @@ impl eframe::App for App {
                     }
                 }
                 DesktopEvent::RevealFailed => self.notify(ctx, "エクスプローラーで表示できません"),
+                DesktopEvent::PlaylistExported(Some(true)) => {
+                    self.notify(ctx, "M3U8 に書き出しました")
+                }
+                DesktopEvent::PlaylistExported(Some(false)) => {
+                    self.notify(ctx, "M3U8 に書き出せませんでした")
+                }
+                DesktopEvent::PlaylistExported(None) => {}
             }
         }
-        if self
-            .persistence
-            .as_ref()
-            .is_some_and(Persistence::had_error)
-        {
-            self.notify(ctx, "設定または状態を保存できませんでした");
+        if let Some(error) = self.persistence.as_ref().and_then(Persistence::take_error) {
+            self.notify(
+                ctx,
+                match error {
+                    SaveError::Playlists => "自作プレイリストを保存できませんでした",
+                    SaveError::SettingsOrState => "設定または状態を保存できませんでした",
+                },
+            );
         }
-        if self.notice.is_some_and(|(_, end)| Instant::now() >= end) {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|(_, end)| Instant::now() >= *end)
+        {
             self.notice = None;
         }
         if self.player.state() == PlayState::Playing {
@@ -320,7 +340,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let focused = ctx.memory(|memory| memory.has_focus(Browser::search_id()));
+        let focused = self.browser.editing_name()
+            || ctx.memory(|memory| memory.has_focus(Browser::search_id()));
         let keys = keys::read(&ctx, self.mini, focused, &mut self.player);
         if keys.toggle_mini {
             self.toggle_mini(&ctx);
@@ -358,6 +379,25 @@ impl eframe::App for App {
                     ) {
                         Some(BrowserAction::PickLibrary) => self.pick_library(&ctx),
                         Some(BrowserAction::Reveal(path)) => self.reveal(&ctx, path),
+                        Some(BrowserAction::SavePlaylists(notice)) => {
+                            if self.playlists_writable
+                                && self.persistence.as_ref().is_some_and(|persistence| {
+                                    persistence.save_playlists(&self.browser.playlists)
+                                })
+                            {
+                                if let Some(notice) = notice {
+                                    self.notify(&ctx, notice);
+                                }
+                            } else {
+                                self.notify(&ctx, "自作プレイリストを保存できませんでした");
+                            }
+                        }
+                        Some(BrowserAction::ExportPlaylist { name, contents }) => {
+                            if !self.desktop.export_playlist(&ctx, &name, contents) {
+                                self.notify(&ctx, "M3U8 に書き出せませんでした");
+                            }
+                        }
+                        Some(BrowserAction::Notice(text)) => self.notify(&ctx, text),
                         None => {}
                     }
                     self.footer(ui, footer);

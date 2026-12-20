@@ -7,7 +7,7 @@ mod settings;
 mod ui;
 
 use eframe::egui::{self, Pos2, WindowLevel};
-use gz_library::storage::app_data_dir;
+use gz_library::{storage::app_data_dir, user_playlists::UserPlaylists};
 
 use settings::{AppState, Settings, WindowRect};
 
@@ -15,6 +15,9 @@ fn main() -> eframe::Result<()> {
     let dir = app_data_dir();
     let settings = dir.as_deref().map(Settings::load).unwrap_or_default();
     let state = dir.as_deref().map(AppState::load).unwrap_or_default();
+    let playlists = dir
+        .as_deref()
+        .map_or_else(|| Ok(UserPlaylists::default()), UserPlaylists::try_load);
     let fonts = ui::fonts::load();
     let saved_window = state.window.as_ref();
     let width = saved_window
@@ -59,6 +62,7 @@ fn main() -> eframe::Result<()> {
                 settings,
                 state,
                 engine,
+                playlists,
             )))
         }),
     )

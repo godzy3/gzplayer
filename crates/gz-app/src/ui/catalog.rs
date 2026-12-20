@@ -4,6 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use gz_library::{AlbumIdx, AlbumSort, LibraryIndex, TrackId, TrackSort};
 
+use gz_library::user_playlists::UserPlaylists;
+
+use super::browser::playlists::{NameEdit, PlaylistRef};
 use super::track_list::{Row, Rows, TrackSubtitle};
 use crate::settings::Tab;
 
@@ -13,6 +16,7 @@ pub enum Location {
     Root,
     Artist(String),
     Album(String),
+    UserPlaylist(u64),
     Playlist {
         pid: String,
         id: u32,
@@ -41,6 +45,8 @@ impl Catalog {
         location: &Location,
         query: &str,
         sort: Sorts,
+        user: &UserPlaylists,
+        edit: Option<&NameEdit>,
     ) -> Self {
         let mut album_id = None;
         let mut title = None;
@@ -64,7 +70,11 @@ impl Catalog {
                     false,
                     TrackSubtitle::ArtistAlbum,
                 ),
-                Tab::Playlists => playlists(index, query, sort.playlist_name),
+                Tab::Playlists => {
+                    let mut rows = user_playlists(user, query, sort.playlist_name, edit);
+                    rows.extend(playlists(index, query, sort.playlist_name));
+                    rows
+                }
                 Tab::Cd => Vec::new(),
             },
             Location::Artist(name) => {
@@ -87,27 +97,25 @@ impl Catalog {
                 album_id = index.albums().iter().position(|album| &album.key == key);
                 album_id.map_or_else(Vec::new, |id| album_rows(index, id, query))
             }
-            Location::Playlist { pid, id } => index
-                .playlists()
-                .iter()
-                .find(|playlist| {
-                    !playlist.folder
-                        && if pid.is_empty() {
-                            playlist.id == *id
-                        } else {
-                            &playlist.persistent_id == pid
-                        }
-                })
-                .map_or_else(Vec::new, |playlist| {
+            Location::UserPlaylist(id) => user.get(*id).map_or_else(Vec::new, |playlist| {
+                title = Some(playlist.name.clone());
+                user_tracks(index, &playlist.tracks, query)
+            }),
+            Location::Playlist { .. } => {
+                if let Some(PlaylistRef::ITunes(i)) = PlaylistRef::from_location(index, location) {
+                    let playlist = &index.playlists()[i];
                     title = Some(playlist.name.clone());
                     tracks(
                         index.filter_tracks(&playlist.track_ids, query),
                         false,
                         TrackSubtitle::ArtistAlbum,
                     )
-                }),
+                } else {
+                    Vec::new()
+                }
+            }
         };
-        let summary = summarize(index, &rows);
+        let summary = summarize(index, &rows, user);
         Self {
             rows: Rows::new(rows),
             summary,
@@ -123,6 +131,7 @@ fn tracks(ids: Vec<TrackId>, numbered: bool, subtitle: TrackSubtitle) -> Vec<Row
             id,
             numbered,
             subtitle,
+            position: None,
         })
         .collect()
 }
@@ -153,9 +162,69 @@ fn album_rows(index: &LibraryIndex, id: AlbumIdx, query: &str) -> Vec<Row> {
             id,
             numbered: true,
             subtitle,
+            position: None,
         });
     }
     rows
+}
+
+fn user_playlists(
+    user: &UserPlaylists,
+    query: &str,
+    by_name: bool,
+    edit: Option<&NameEdit>,
+) -> Vec<Row> {
+    let mut rows = vec![Row::UserHeading];
+    if edit.is_some_and(|edit| edit.target.is_none()) {
+        rows.push(Row::NewPlaylist);
+    }
+    let query = query.to_lowercase();
+    let mut lists: Vec<_> = user
+        .list()
+        .iter()
+        .filter_map(|list| {
+            let name = list.name.to_lowercase();
+            (edit.is_some_and(|edit| edit.target == Some(list.id))
+                || query.split_whitespace().all(|word| name.contains(word)))
+            .then_some((name, list.id))
+        })
+        .collect();
+    if by_name {
+        lists.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    rows.extend(lists.into_iter().map(|(_, id)| Row::UserPlaylist(id)));
+    rows
+}
+
+fn user_tracks(index: &LibraryIndex, persistent_ids: &[String], query: &str) -> Vec<Row> {
+    let ids: Vec<_> = persistent_ids
+        .iter()
+        .map(|pid| index.track_by_pid(pid).map(|track| track.id))
+        .collect();
+    let matches = (!query.trim().is_empty()).then(|| {
+        let known: Vec<_> = ids.iter().flatten().copied().collect();
+        index
+            .filter_tracks(&known, query)
+            .into_iter()
+            .collect::<HashSet<_>>()
+    });
+    ids.into_iter()
+        .enumerate()
+        .filter_map(|(position, id)| match id {
+            Some(id) if matches.as_ref().is_none_or(|matches| matches.contains(&id)) => {
+                Some(Row::Track {
+                    id,
+                    numbered: false,
+                    subtitle: TrackSubtitle::ArtistAlbum,
+                    position: Some(position),
+                })
+            }
+            None if matches.is_none() || "見つからない曲".contains(query.trim()) => {
+                Some(Row::MissingTrack(position))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn playlists(index: &LibraryIndex, query: &str, by_name: bool) -> Vec<Row> {
@@ -233,17 +302,22 @@ fn playlists(index: &LibraryIndex, query: &str, by_name: bool) -> Vec<Row> {
     rows
 }
 
-fn summarize(index: &LibraryIndex, rows: &[Row]) -> (usize, u64) {
-    if rows.iter().any(|row| matches!(row, Row::Track { .. })) {
-        return rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Track { id, .. } => index.track(*id),
-                _ => None,
-            })
-            .fold((0, 0_u64), |(count, ms), track| {
-                (count + 1, ms.saturating_add(track.duration_ms.unwrap_or(0)))
-            });
+fn summarize(index: &LibraryIndex, rows: &[Row], user: &UserPlaylists) -> (usize, u64) {
+    if rows
+        .iter()
+        .any(|row| matches!(row, Row::Track { .. } | Row::MissingTrack(_)))
+    {
+        return rows.iter().fold((0, 0_u64), |(count, ms), row| match row {
+            Row::Track { id, .. } => {
+                let duration = index
+                    .track(*id)
+                    .and_then(|track| track.duration_ms)
+                    .unwrap_or(0);
+                (count + 1, ms.saturating_add(duration))
+            }
+            Row::MissingTrack(_) => (count + 1, ms),
+            _ => (count, ms),
+        });
     }
 
     let mut ids = HashSet::new();
@@ -260,6 +334,7 @@ fn summarize(index: &LibraryIndex, rows: &[Row]) -> (usize, u64) {
                 folder: false,
                 ..
             } => ids.extend(index.playlists()[i].track_ids.iter().copied()),
+            Row::UserPlaylist(id) => ids.extend(PlaylistRef::User(id).track_ids(index, user)),
             _ => {}
         }
     }
@@ -312,16 +387,28 @@ mod tests {
             &AlbumOverrides::default(),
         );
 
+        let mut user = UserPlaylists::default();
+        let last = user.create("B 電車");
+        user.create("バス");
+        let first = user.create("A 電車");
         let root = Catalog::build(
             &index,
             Tab::Playlists,
             &Location::Root,
             "電車",
-            Sorts::default(),
+            Sorts {
+                playlist_name: true,
+                ..Sorts::default()
+            },
+            &user,
+            None,
         );
         assert!(matches!(
             root.rows.entries.as_slice(),
             [
+                Row::UserHeading,
+                Row::UserPlaylist(a),
+                Row::UserPlaylist(b),
                 Row::Heading(_),
                 Row::Playlist {
                     index: 1,
@@ -333,7 +420,7 @@ mod tests {
                     depth: 1,
                     folder: false
                 },
-            ]
+            ] if *a == first && *b == last
         ));
         let detail = Catalog::build(
             &index,
@@ -344,6 +431,8 @@ mod tests {
             },
             "",
             Sorts::default(),
+            &UserPlaylists::default(),
+            None,
         );
         assert_eq!(detail.title.as_deref(), Some("電車"));
         assert_eq!(detail.summary, (2, 14_000));
