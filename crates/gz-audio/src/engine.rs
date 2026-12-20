@@ -14,6 +14,8 @@ use rodio::{
     ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Sample, SampleRate, Source,
 };
 
+use crate::spectrum::{Capture, Ring, SPECTRUM_SAMPLES};
+
 const UPDATE_INTERVAL: Duration = Duration::from_millis(15);
 
 pub type ItemId = u64;
@@ -96,6 +98,7 @@ pub struct Engine {
     commands: Sender<Message>,
     events: Receiver<Event>,
     status: Arc<Mutex<Status>>,
+    spectrum: Arc<Ring>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -105,6 +108,7 @@ impl Engine {
         let (commands, incoming) = mpsc::channel();
         let (outgoing, events) = mpsc::channel();
         let playback = Playback::new();
+        let spectrum = playback.capture.reader();
         let status = Arc::new(Mutex::new(playback.status()));
         let mut worker = Worker {
             playback: Arc::new(Mutex::new(playback)),
@@ -122,6 +126,7 @@ impl Engine {
             commands,
             events,
             status,
+            spectrum,
             thread: Some(thread),
         })
     }
@@ -137,6 +142,11 @@ impl Engine {
     /// 出力側のロックを取らず、最後に公開された状態を返す。
     pub fn status(&self) -> Status {
         lock(&self.status).clone()
+    }
+
+    /// 現在曲の新しいサンプルが揃っていればコピーし、そのサンプリング周波数を返す。
+    pub fn spectrum(&self, id: ItemId, samples: &mut [f32; SPECTRUM_SAMPLES]) -> Option<u32> {
+        self.spectrum.read(id, samples)
     }
 
     /// イベントの送信後に、再生スレッドから呼ぶ関数を登録する。
@@ -376,6 +386,7 @@ struct Playback {
     volume: f32,
     gain: f32,
     events: Vec<Event>,
+    capture: Capture,
 }
 
 impl Playback {
@@ -387,6 +398,7 @@ impl Playback {
             volume: 1.0,
             gain: 1.0,
             events: Vec::new(),
+            capture: Capture::default(),
         }
     }
 
@@ -424,6 +436,7 @@ impl Playback {
     }
 
     fn start(&mut self, track: Track) {
+        self.capture.reset(track.id, track.format.sample_rate.get());
         self.events.push(Event::TrackStarted {
             id: track.id,
             duration: track.duration,
@@ -443,13 +456,14 @@ impl Playback {
     }
 
     fn seek(&mut self, position: Duration) {
-        if let Some(track) = &mut self.current
-            && let Err(error) = track.seek(position)
-        {
-            self.events.push(Event::Error {
-                id: Some(track.id),
-                message: error.to_string(),
-            });
+        if let Some(track) = &mut self.current {
+            match track.seek(position) {
+                Ok(()) => self.capture.reset(track.id, track.format.sample_rate.get()),
+                Err(error) => self.events.push(Event::Error {
+                    id: Some(track.id),
+                    message: error.to_string(),
+                }),
+            }
         }
     }
 
@@ -468,6 +482,11 @@ impl Playback {
 
     fn set_state(&mut self, state: PlayState) {
         if self.state != state {
+            if state == PlayState::Paused
+                && let Some(track) = &self.current
+            {
+                self.capture.reset(track.id, track.format.sample_rate.get());
+            }
             self.state = state;
             self.events.push(Event::StateChanged(state));
         }
@@ -476,6 +495,7 @@ impl Playback {
     fn clear_tracks(&mut self) {
         self.current = None;
         self.next = None;
+        self.capture.reset(0, 0);
     }
 
     fn stop(&mut self) {
@@ -496,14 +516,17 @@ impl Playback {
         while let Some(track) = &mut self.current {
             // 同じフレーム内で曲をまたがない。半端なフレームは残りのチャンネルを無音にする。
             let mut has_sample = false;
+            let mut mono = 0.0;
             for channel in &mut *frame {
                 let Some(sample) = track.samples.next() else {
                     break;
                 };
                 *channel = sample * self.gain;
+                mono += sample;
                 has_sample = true;
             }
             if has_sample {
+                self.capture.push(mono / frame.len() as f32);
                 return;
             }
 
@@ -740,6 +763,35 @@ mod tests {
             output.take(8).collect::<Vec<_>>(),
             [0.25, 0.25, 0.5, 0.5, 0.75, -0.75, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn spectrum_uses_unscaled_samples_and_never_bridges_tracks_or_seeks() {
+        let mut playback = Playback::new();
+        let ring = playback.capture.reader();
+        let mut samples = [0.0; SPECTRUM_SAMPLES];
+        playback.set_volume(0.0);
+        playback.load(1, track(1, &[0.25; SPECTRUM_SAMPLES * 3]), false);
+        playback.set_next(2, track(2, &[0.75; SPECTRUM_SAMPLES]));
+        for _ in 0..SPECTRUM_SAMPLES * 3 {
+            assert_eq!(render(&mut playback), 0.0);
+        }
+        assert_eq!(ring.read(1, &mut samples), Some(FORMAT.sample_rate.get()));
+        assert_eq!(samples, [0.25; SPECTRUM_SAMPLES]);
+
+        render(&mut playback);
+        assert_eq!(ring.read(1, &mut samples), None);
+        assert_eq!(ring.read(2, &mut samples), None);
+        for _ in 1..SPECTRUM_SAMPLES {
+            render(&mut playback);
+        }
+        assert!(ring.read(2, &mut samples).is_some());
+        assert_eq!(samples, [0.75; SPECTRUM_SAMPLES]);
+
+        playback.seek(Duration::ZERO);
+        assert_eq!(ring.read(2, &mut samples), None);
+        playback.stop();
+        assert_eq!(ring.read(2, &mut samples), None);
     }
 
     #[test]

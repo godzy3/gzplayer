@@ -20,6 +20,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
 souvlaki = { version = "0.9.3", default-features = false }
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", default-features = false, features = ["eframe", "wgpu"] }

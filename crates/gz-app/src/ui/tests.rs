@@ -1,20 +1,21 @@
 //! 画面を出さずに、本物の `App` をマウスとキーで操作する。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2};
 use egui_kittest::{Harness, kittest::Queryable};
-use gz_audio::Engine;
+use gz_audio::{Command, Engine, Event as EngineEvent, ItemId, PlayState, RepeatMode, Status};
 use gz_cd::{CdError, CdText, Toc, TocTrack};
-use gz_library::user_playlists::UserPlaylists;
+use gz_library::{TrackSort, user_playlists::UserPlaylists};
 
 use super::App;
 use crate::cd_service::{CdService, Drives};
-use crate::player::PlayItem;
+use crate::player::{PlayItem, PlaybackEngine};
 use crate::settings::{AppState, Settings};
 
 struct Screen<'a> {
@@ -22,7 +23,12 @@ struct Screen<'a> {
 }
 
 impl Screen<'_> {
-    fn open(library: Option<PathBuf>, dir: &Path, engine: Option<Engine>, render: bool) -> Self {
+    fn open(
+        library: Option<PathBuf>,
+        dir: &Path,
+        engine: Option<Box<dyn PlaybackEngine>>,
+        render: bool,
+    ) -> Self {
         let dir = dir.to_owned();
         let settings = Settings {
             library_path: library,
@@ -241,7 +247,14 @@ fn toc(sectors: &[u32]) -> Toc {
 fn tour() {
     let out = PathBuf::from(std::env::var_os("GZPLAYER_TOUR").expect("GZPLAYER_TOUR"));
     let dir = tempfile::tempdir().unwrap();
-    let mut s = Screen::open(None, dir.path(), Engine::spawn().ok(), true);
+    let mut s = Screen::open(
+        None,
+        dir.path(),
+        Engine::spawn()
+            .ok()
+            .map(|engine| Box::new(engine) as Box<dyn PlaybackEngine>),
+        true,
+    );
     let mut n = 0;
     let mut shot = |s: &mut Screen, name: &str| {
         n += 1;
@@ -352,6 +365,48 @@ fn tour() {
     shot(&mut s, "cd");
     s.wait(3000);
     shot(&mut s, "cd_named");
+    // ミニプレイヤー。340×94 の等倍と 3 倍で、再生中・シークバーに載せた状態・一時停止を撮る。
+    s.key(Modifiers::CTRL, Key::M);
+    // 曲名が流れる様子も撮れるよう、いちばん長い曲名の曲から始める。
+    let index = s.app().library.clone().unwrap();
+    let mut tracks: Vec<_> = index
+        .find_tracks("", TrackSort::default())
+        .into_iter()
+        .filter_map(|id| index.track(id))
+        .filter(|track| track.playable)
+        .collect();
+    tracks.sort_by_key(|track| std::cmp::Reverse(track.name.chars().count()));
+    let items = tracks
+        .iter()
+        .take(3)
+        .map(|track| PlayItem::Library(track.persistent_id.clone()))
+        .collect();
+    s.harness.state_mut().player.play(items, 0, false);
+    for scale in [1.0, 3.0] {
+        s.harness.set_pixels_per_point(scale);
+        s.harness.step();
+        s.harness.set_size(mini_size());
+        s.wait(2500);
+        if s.app().player.state() != PlayState::Playing {
+            s.click(52.0, 74.0);
+            s.wait(800);
+        }
+        shot(&mut s, &format!("mini_{scale}x_playing"));
+        s.harness.hover_at(pos2(166.0, 74.0));
+        s.wait(100);
+        shot(&mut s, &format!("mini_{scale}x_seek"));
+        s.click(243.0, 74.0);
+        s.click(266.0, 74.0);
+        s.harness.hover_at(pos2(170.0, 30.0));
+        s.click(52.0, 74.0);
+        s.harness.hover_at(pos2(170.0, 30.0));
+        s.wait(1500);
+        shot(&mut s, &format!("mini_{scale}x_paused"));
+    }
+}
+
+fn mini_size() -> eframe::egui::Vec2 {
+    super::mini::SIZE
 }
 
 const TRACKS: [(&str, &str, u32); 4] = [
@@ -721,4 +776,176 @@ fn cd_insertion_lists_tracks_and_ejection_removes_them_from_the_queue() {
         screen.wait(20);
     }
     assert_eq!(screen.app().browser.tab(), Tab::Albums);
+}
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+/// 命令を記録し、曲を開いたら長さ 3 分の曲として返す偽のエンジン。
+struct FakeEngine {
+    log: Log,
+    events: Mutex<VecDeque<EngineEvent>>,
+    status: Mutex<Status>,
+}
+
+impl FakeEngine {
+    fn new(log: Log) -> Self {
+        Self {
+            log,
+            events: Mutex::default(),
+            status: Mutex::new(Status {
+                id: None,
+                state: PlayState::Stopped,
+                position: Duration::ZERO,
+                duration: None,
+                volume: 1.0,
+            }),
+        }
+    }
+}
+
+impl PlaybackEngine for FakeEngine {
+    fn send(&self, command: Command) {
+        let mut status = self.status.lock().unwrap();
+        let entry = match command {
+            Command::Load {
+                id,
+                start_at,
+                paused,
+                ..
+            } => {
+                let duration = Some(Duration::from_secs(180));
+                *status = Status {
+                    id: Some(id as ItemId),
+                    state: if paused {
+                        PlayState::Paused
+                    } else {
+                        PlayState::Playing
+                    },
+                    position: start_at,
+                    duration,
+                    volume: status.volume,
+                };
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push_back(EngineEvent::TrackStarted { id, duration });
+                "load".to_owned()
+            }
+            Command::Play => {
+                status.state = PlayState::Playing;
+                "play".to_owned()
+            }
+            Command::Pause => {
+                status.state = PlayState::Paused;
+                "pause".to_owned()
+            }
+            Command::Seek(position) => {
+                status.position = position;
+                format!("seek {}", position.as_secs())
+            }
+            Command::Stop => {
+                status.state = PlayState::Stopped;
+                "stop".to_owned()
+            }
+            Command::SetNext(_) | Command::SetVolume(_) | Command::Shutdown => return,
+        };
+        self.log.lock().unwrap().push(entry);
+    }
+
+    fn try_recv(&self) -> Option<EngineEvent> {
+        self.events.lock().unwrap().pop_front()
+    }
+
+    fn status(&self) -> Status {
+        self.status.lock().unwrap().clone()
+    }
+}
+
+/// 2 曲目を再生中にして、ミニプレイヤーへ切り替えた画面。
+fn open_mini(dir: &Path) -> (Screen<'static>, Log) {
+    let log = Log::default();
+    let engine = Box::new(FakeEngine::new(Arc::clone(&log))) as Box<dyn PlaybackEngine>;
+    let mut s = Screen::open(Some(write_library(dir)), dir, Some(engine), false);
+    s.click(120.0, 170.0);
+    s.double_click(120.0, 255.0);
+    s.key(Modifiers::CTRL, Key::M);
+    assert!(s.app().windows.mini);
+    (s, log)
+}
+
+fn last(log: &Log) -> Option<String> {
+    log.lock().unwrap().last().cloned()
+}
+
+#[test]
+fn mini_play_button_pauses_and_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, log) = open_mini(dir.path());
+    assert_eq!(s.app().player.state(), PlayState::Playing);
+    s.click(52.0, 74.0);
+    assert_eq!(s.app().player.state(), PlayState::Paused);
+    assert_eq!(last(&log).as_deref(), Some("pause"));
+    s.click(52.0, 74.0);
+    assert_eq!(s.app().player.state(), PlayState::Playing);
+    assert_eq!(last(&log).as_deref(), Some("play"));
+}
+
+#[test]
+fn mini_next_and_previous_move_through_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = open_mini(dir.path());
+    s.click(83.0, 74.0);
+    assert_eq!(s.current().as_deref(), Some("Third Song"));
+    s.click(21.0, 74.0);
+    assert_eq!(s.current().as_deref(), Some("Second Song"));
+}
+
+#[test]
+fn mini_seek_bar_moves_to_the_clicked_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, log) = open_mini(dir.path());
+    // 溝は x 106–226。中央は 180 秒の半分。
+    s.click(166.0, 74.0);
+    let seek = last(&log).unwrap();
+    let seconds: u64 = seek.strip_prefix("seek ").unwrap().parse().unwrap();
+    assert!((88..=92).contains(&seconds), "{seek}");
+}
+
+#[test]
+fn mini_shuffle_and_repeat_buttons_toggle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = open_mini(dir.path());
+    assert!(!s.app().player.queue().shuffle());
+    s.click(243.0, 74.0);
+    assert!(s.app().player.queue().shuffle());
+    s.click(243.0, 74.0);
+    assert!(!s.app().player.queue().shuffle());
+    assert_eq!(s.app().player.queue().repeat(), RepeatMode::Off);
+    s.click(266.0, 74.0);
+    assert_ne!(s.app().player.queue().repeat(), RepeatMode::Off);
+}
+
+#[test]
+fn mini_returns_to_normal_by_button_lcd_and_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = open_mini(dir.path());
+    s.click(326.0, 31.0);
+    assert!(!s.app().windows.mini);
+    s.key(Modifiers::CTRL, Key::M);
+    assert!(s.app().windows.mini);
+    s.double_click(150.0, 30.0);
+    assert!(!s.app().windows.mini);
+    s.key(Modifiers::CTRL, Key::M);
+    s.key(Modifiers::CTRL, Key::M);
+    assert!(!s.app().windows.mini);
+}
+
+#[test]
+fn mini_pin_button_changes_only_the_mini_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = open_mini(dir.path());
+    assert!(s.app().settings.mini_always_on_top);
+    s.click(326.0, 47.0);
+    assert!(!s.app().settings.mini_always_on_top);
+    assert!(!s.app().settings.always_on_top);
 }

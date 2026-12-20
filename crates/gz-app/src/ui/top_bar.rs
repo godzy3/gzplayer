@@ -10,7 +10,7 @@ use gz_library::TrackId;
 use super::theme::{self, ACCENT, SECONDARY, SMALL, SURFACE, TEXT, TITLE};
 use crate::player::{Player, TrackDisplay};
 
-pub const HEIGHT: f32 = 92.0;
+const HEIGHT: f32 = 92.0;
 
 pub enum TopAction {
     OpenAlbum(TrackId),
@@ -30,19 +30,12 @@ impl TopBar {
         &mut self,
         ui: &mut Ui,
         player: &mut Player,
-        mini: bool,
         always_on_top: bool,
     ) -> Option<TopAction> {
         let track = player.current_display();
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), HEIGHT), Sense::hover());
-        let action = metadata(
-            ui,
-            band(rect, 0.0, 36.0),
-            track.as_ref(),
-            mini,
-            always_on_top,
-        );
+        let action = metadata(ui, band(rect, 0.0, 36.0), track.as_ref(), always_on_top);
         self.seek(ui, band(rect, 37.0, 19.0), player);
         let mut controls_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -147,7 +140,6 @@ fn metadata(
     ui: &mut Ui,
     rect: Rect,
     track: Option<&TrackDisplay>,
-    mini: bool,
     always_on_top: bool,
 ) -> Option<TopAction> {
     let text_area = Rect::from_min_max(rect.min, rect.max - Vec2::new(62.0, 0.0));
@@ -206,12 +198,7 @@ fn metadata(
     );
     buttons.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 1.0;
-        let (symbol, tip) = if mini {
-            (icon::CORNERS_OUT, "通常表示に戻る")
-        } else {
-            (icon::CORNERS_IN, "ミニモード")
-        };
-        if theme::icon_button(ui, symbol, tip, 15.0, mini).clicked() {
+        if theme::icon_button(ui, icon::CORNERS_IN, "ミニモード", 15.0, false).clicked() {
             action = Some(TopAction::ToggleMini);
         }
         let response = theme::icon_button(ui, icon::DOTS_THREE, "メニュー", 16.0, false);
@@ -227,14 +214,7 @@ fn metadata(
                     },
                     TopAction::ToggleAlwaysOnTop,
                 ),
-                (
-                    if mini {
-                        "✓ ミニモード"
-                    } else {
-                        "ミニモード"
-                    },
-                    TopAction::ToggleMini,
-                ),
+                ("ミニモード", TopAction::ToggleMini),
             ] {
                 if ui.button(label).on_hover_text(label).clicked() {
                     action = Some(command);
