@@ -34,6 +34,11 @@ UI とエンジンは channel だけでつなぐ。UI スレッドで I/O やデ
 - アイコンは `egui-phosphor`。日本語フォントは起動時に `C:\Windows\Fonts` の Yu Gothic（無ければ Meiryo）を読み込む
 - 常に最前面、ミニモード（上段だけ）
 
+## 動作確認
+- `crates/gz-app/src/ui/tests.rs` は画面を出さずに本物の `App` をマウスとキーで操作する（`egui_kittest`）
+- `GZPLAYER_TOUR=<出力先> cargo test -p gz-app tour -- --ignored` で、手元のライブラリを使って主な画面を画像に残す
+- `GZPLAYER_DATA_DIR` で設定・状態の保存先を変えられる。試すときに普段の設定を汚さない
+
 ## データの置き場所
 - ライブラリ XML: 既定は `<マイミュージック>\iTunes\iTunes Music Library.xml`。設定で変更できる
 - 設定、状態、自作プレイリスト、CD メタデータのキャッシュ: `%APPDATA%\gzplayer\` に JSON で置く
@@ -42,6 +47,8 @@ UI とエンジンは channel だけでつなぐ。UI スレッドで I/O やデ
 ## CD
 - `\\.\X:` を開き、`IOCTL_CDROM_READ_TOC_EX`（TOC と CD-Text）と `IOCTL_CDROM_RAW_READ`（CDDA）を使う。44.1kHz / 16bit / ステレオの rodio Source にする。読み出しは別スレッドで先読みする
 - メタデータは CD-Text → MusicBrainz（Disc ID で照会。User-Agent は `gzplayer/<ver> ( https://github.com/godzy3/gzplayer )`、1 秒に 1 回まで）→ iTunes ライブラリとの曲長照合（曲数と各曲の長さが ±2 秒以内）の順で探し、結果をキャッシュする
+- CD の次の曲は、前の曲が終わってから開く。先に開くと 1 台のドライブを 2 か所から読むことになり、音が途切れうるため。曲間が少し空くのと引き換え
+- 実物の CD では未確認（#15）。開発機に光学ドライブが無く、偽のドライブで挿入・曲名・キュー・取り出しを確かめた
 
 ## 代替案
 | 案 | 却下理由 |
