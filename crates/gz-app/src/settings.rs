@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::player::PlayItem;
 use gz_audio::PlayQueue;
 use gz_library::storage::{self, StorageError};
 
@@ -20,7 +21,7 @@ pub struct Settings {
     pub always_on_top: bool,
 }
 
-/// ウィンドウの位置と大きさ
+/// ウィンドウの物理画面上の位置と、論理ポイントでの幅・通常表示の高さ。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowRect {
@@ -53,10 +54,10 @@ pub struct AppState {
     /// 音量（0.0..=1.0）
     pub volume: f32,
     /// 再生キュー（曲の Persistent ID）
-    pub queue: PlayQueue<String>,
+    pub queue: PlayQueue<PlayItem>,
     /// 再生位置（ミリ秒）
     pub position_ms: u64,
-    /// ウィンドウの位置と大きさ
+    /// ウィンドウの物理画面上の位置と、論理ポイントでの幅・通常表示の高さ。
     pub window: Option<WindowRect>,
     /// 選択中のタブ
     pub tab: Tab,
@@ -206,8 +207,8 @@ mod tests {
             volume: 0.5,
             queue: {
                 let mut q = PlayQueue::new();
-                q.push_back("id1".to_string());
-                q.push_back("id2".to_string());
+                q.push_back(PlayItem::Library("id1".into()));
+                q.push_back(PlayItem::Library("id2".into()));
                 q
             },
             position_ms: 12345,
@@ -236,7 +237,10 @@ mod tests {
             })
         );
         assert_eq!(loaded.queue.len(), 2);
-        assert_eq!(loaded.queue.current(), Some(&"id1".to_string()));
+        assert_eq!(
+            loaded.queue.current(),
+            Some(&PlayItem::Library("id1".into()))
+        );
     }
 
     #[test]
@@ -409,6 +413,6 @@ mod tests {
         );
         let loaded = AppState::load(dir.path());
         assert_eq!(loaded.queue.len(), 3);
-        assert_eq!(loaded.queue.current(), Some(&"b".to_string()));
+        assert_eq!(loaded.queue.current(), Some(&PlayItem::Library("b".into())));
     }
 }
