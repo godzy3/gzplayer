@@ -2,6 +2,7 @@
 
 mod browser;
 mod catalog;
+mod cd;
 mod desktop;
 pub mod fonts;
 mod keys;
@@ -22,10 +23,11 @@ use gz_library::{LibraryIndex, storage::StorageError, user_playlists::UserPlayli
 use self::browser::{Browser, BrowserAction, LoadState};
 use self::desktop::{Desktop, DesktopEvent};
 use self::top_bar::{TopAction, TopBar};
+use crate::cd_service::CdService;
 use crate::library_service::{LibraryEvent, LibraryService};
 use crate::persistence::{Persistence, SaveError};
 use crate::player::Player;
-use crate::settings::{AppState, Settings, WindowRect};
+use crate::settings::{AppState, Settings, Tab, WindowRect};
 
 pub const MIN_WIDTH: f32 = 300.0;
 pub const MIN_HEIGHT: f32 = 200.0;
@@ -41,6 +43,8 @@ pub struct App {
     full_height: f32,
     top: TopBar,
     browser: Browser,
+    cd: cd::CdTab,
+    media_keys: Option<crate::media_keys::MediaKeys>,
     player: Player,
     library: Option<Arc<LibraryIndex>>,
     library_service: Option<LibraryService>,
@@ -81,6 +85,8 @@ impl App {
             window: state.window,
             top: TopBar::default(),
             browser: Browser::new(state.tab, playlists.unwrap_or_default()),
+            cd: cd::CdTab::default(),
+            media_keys: None,
             player: Player::new(engine, state.queue, state.volume, state.position_ms),
             library: None,
             library_service,
@@ -102,6 +108,21 @@ impl App {
             app.notify(ctx, "自作プレイリストを読み込めませんでした");
         }
         app
+    }
+
+    pub fn connect_desktop_playback(
+        &mut self,
+        cc: &eframe::CreationContext<'_>,
+        dir: Option<PathBuf>,
+    ) {
+        let ctx = cc.egui_ctx.clone();
+        self.cd.service = CdService::spawn(
+            crate::cd_service::OpticalDrives,
+            dir,
+            Arc::new(move || ctx.request_repaint()),
+        )
+        .ok();
+        self.media_keys = crate::media_keys::MediaKeys::attach(cc);
     }
 
     fn reload(&mut self, ctx: &egui::Context) {
@@ -126,6 +147,7 @@ impl App {
                     let reloaded = self.library.is_some();
                     self.player.set_library(Arc::clone(&index));
                     self.browser.replace_index(&index);
+                    self.cd.set_library(Arc::clone(&index));
                     self.library = Some(index);
                     if reloaded {
                         self.notify(ctx, "ライブラリを読み直しました");
@@ -154,8 +176,8 @@ impl App {
     fn snapshot(&self) -> AppState {
         AppState {
             volume: self.player.volume(),
-            queue: self.player.queue().clone(),
-            position_ms: top_bar::ms(self.player.position()),
+            queue: self.player.saved_queue(),
+            position_ms: top_bar::ms(self.player.saved_position()),
             window: self.window.clone(),
             tab: self.browser.tab(),
             mini_mode: self.mini,
@@ -169,7 +191,7 @@ impl App {
                 self.persisted_revision = revision;
                 persistence.schedule(self.snapshot());
             } else if self.player.state() == PlayState::Playing {
-                persistence.update_position(top_bar::ms(self.player.position()));
+                persistence.update_position(top_bar::ms(self.player.saved_position()));
             }
         }
     }
@@ -276,7 +298,7 @@ impl App {
         footer.horizontal_centered(|ui| {
             if let Some((message, _)) = &self.notice {
                 theme::label(ui, message, theme::SMALL, theme::SECONDARY);
-            } else if self.library.is_some() {
+            } else if self.library.is_some() && self.browser.tab() != Tab::Cd {
                 let (count, duration) = self.browser.summary();
                 theme::label(
                     ui,
@@ -294,6 +316,17 @@ impl eframe::App for App {
         self.remember_window(ctx, frame);
         self.player.poll();
         self.library_events(ctx);
+        if self.cd.poll(&mut self.player) {
+            self.notify(ctx, "CD の候補を保存できませんでした");
+        }
+        if self.cd.absent() {
+            self.browser.hide_cd();
+        }
+        if let Some(media_keys) = &mut self.media_keys
+            && media_keys.poll(&mut self.player).is_none()
+        {
+            self.media_keys = None;
+        }
         if let Some(notice) = self.player.take_notice() {
             self.notify(ctx, notice);
         }
@@ -349,13 +382,10 @@ impl eframe::App for App {
         egui::Frame::central_panel(ui.style())
             .inner_margin(egui::Margin::same(theme::MARGIN))
             .show(ui, |ui| {
-                if let Some(action) = self.top.show(
-                    ui,
-                    &mut self.player,
-                    self.library.as_deref(),
-                    self.mini,
-                    self.settings.always_on_top,
-                ) {
+                if let Some(action) =
+                    self.top
+                        .show(ui, &mut self.player, self.mini, self.settings.always_on_top)
+                {
                     self.top_action(&ctx, action);
                 }
                 if !self.mini && ui.available_height() >= FOOTER {
@@ -376,6 +406,7 @@ impl eframe::App for App {
                         self.load_state,
                         keys,
                         &mut self.player,
+                        &mut self.cd,
                     ) {
                         Some(BrowserAction::PickLibrary) => self.pick_library(&ctx),
                         Some(BrowserAction::Reveal(path)) => self.reveal(&ctx, path),

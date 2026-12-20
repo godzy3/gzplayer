@@ -71,6 +71,7 @@ pub(super) fn paint_row(
             response.context_menu(|ui| remove_menu(ui, i, &mut action));
             None
         }
+        Row::Cd { .. } => None,
         Row::Album(id) => {
             let album = &index.albums()[*id];
             let subtitle = album.year.map_or_else(
@@ -305,7 +306,7 @@ fn remove_menu(ui: &mut Ui, row: usize, action: &mut Option<ListAction>) {
     }
 }
 
-fn text_lines(
+pub(in crate::ui) fn text_lines(
     ui: &Ui,
     rect: Rect,
     title: &str,

@@ -14,6 +14,7 @@ use crate::player::PlayItem;
 
 mod row;
 use row::paint_row;
+pub(super) use row::text_lines;
 
 #[derive(Clone, Copy)]
 pub enum TrackSubtitle {
@@ -41,12 +42,16 @@ pub enum Row {
         position: Option<usize>,
     },
     Heading(String),
+    Cd {
+        two_lines: bool,
+    },
 }
 
 impl Row {
     fn height(&self) -> f32 {
         match self {
             Self::Album(_)
+            | Self::Cd { two_lines: true }
             | Self::Track {
                 subtitle: TrackSubtitle::Artist | TrackSubtitle::ArtistAlbum,
                 ..
@@ -123,6 +128,10 @@ impl Selection {
 
     pub fn restore(&mut self) {
         self.restore_offset = true;
+    }
+
+    pub fn restore_focus(&mut self) {
+        self.reveal_focus = true;
     }
 
     pub fn clear_selection(&mut self) {
@@ -217,12 +226,35 @@ pub fn show(
     rows: &Rows,
     selection: &mut Selection,
     playing: Option<&PlayItem>,
-    mut playlists: PlaylistRows<'_>,
+    playlists: PlaylistRows<'_>,
 ) -> Option<ListAction> {
-    let height = ui.available_height().max(0.0);
     let playing = playing
         .and_then(|item| item.track(index))
         .map(|track| track.id);
+    let PlaylistRows {
+        lists,
+        edit,
+        reorder,
+    } = playlists;
+    show_rows(
+        ui,
+        rows,
+        selection,
+        edit,
+        reorder,
+        |ui, row, response, i| paint_row(ui, index, row, response, i, playing, lists),
+    )
+}
+
+pub fn show_rows(
+    ui: &mut Ui,
+    rows: &Rows,
+    selection: &mut Selection,
+    mut edit: Option<&mut NameEdit>,
+    reorder: bool,
+    paint: impl Fn(&mut Ui, &Row, egui::Response, usize) -> Option<ListAction>,
+) -> Option<ListAction> {
+    let height = ui.available_height().max(0.0);
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt("library-rows")
         .max_height(height)
@@ -254,7 +286,7 @@ pub fn show(
             let row = &rows.entries[i];
             let rect =
                 Rect::from_min_size(min + Vec2::new(0.0, start), Vec2::new(width, row.height()));
-            if let Some(edit) = playlists.edit.as_deref_mut()
+            if let Some(edit) = edit.as_deref_mut()
                 && match row {
                     Row::UserPlaylist(id) => edit.target == Some(*id),
                     Row::NewPlaylist => edit.target.is_none(),
@@ -266,7 +298,7 @@ pub fn show(
                 }
                 continue;
             }
-            let position = row.position().filter(|_| playlists.reorder);
+            let position = row.position().filter(|_| reorder);
             let response = ui.interact(
                 rect,
                 ui.scope_id().with(i),
@@ -285,7 +317,10 @@ pub fn show(
                     action = Some(ListAction::Play(i));
                 } else if !modifiers.ctrl
                     && !modifiers.shift
-                    && !matches!(row, Row::Track { .. } | Row::MissingTrack(_))
+                    && !matches!(
+                        row,
+                        Row::Track { .. } | Row::MissingTrack(_) | Row::Cd { .. }
+                    )
                 {
                     action = Some(ListAction::Open(i));
                 }
@@ -320,7 +355,7 @@ pub fn show(
                     }
                 }
             }
-            if let Some(next) = paint_row(ui, index, row, response, i, playing, playlists.lists) {
+            if let Some(next) = paint(ui, row, response, i) {
                 action = Some(next);
             }
         }

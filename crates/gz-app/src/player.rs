@@ -1,6 +1,6 @@
 //! 再生エンジンのイベントとキューの位置を対応付ける。
 
-use std::collections::{HashSet, hash_map::RandomState};
+use std::collections::{HashMap, HashSet, hash_map::RandomState};
 use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,11 +13,18 @@ use gz_audio::{
 use gz_library::LibraryIndex;
 use serde::{Deserialize, Serialize};
 
+use crate::cd_service::Disc;
+
 /// ライブラリ曲は、従来の state.json と同じ文字列で保存する。
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PlayItem {
     Library(String),
+    Cd {
+        drive: char,
+        disc_id: String,
+        track: u8,
+    },
 }
 
 impl PlayItem {
@@ -32,6 +39,14 @@ impl PlayItem {
     pub fn track<'a>(&self, index: &'a LibraryIndex) -> Option<&'a gz_library::Track> {
         match self {
             Self::Library(id) => index.track_by_pid(id),
+            Self::Cd { .. } => None,
+        }
+    }
+
+    fn cd_drive(&self) -> Option<char> {
+        match self {
+            Self::Cd { drive, .. } => Some(*drive),
+            Self::Library(_) => None,
         }
     }
 
@@ -67,16 +82,55 @@ struct Active {
     replaced_next: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum Source {
+    File(PathBuf),
+    Cd {
+        drive: char,
+        disc_id: String,
+        track: u8,
+    },
+}
+
+impl Source {
+    fn spec(&self) -> SourceSpec {
+        match self.clone() {
+            Self::File(path) => SourceSpec::File(path),
+            Self::Cd {
+                drive,
+                disc_id,
+                track,
+            } => SourceSpec::Custom(Box::new(move || {
+                let toc = gz_cd::read_toc(drive).map_err(|error| error.to_string())?;
+                if gz_cd::metadata::disc_id(&toc) != disc_id {
+                    return Err("CD が入れ替わりました".into());
+                }
+                gz_cd::open_track_source(drive, &toc, track).map_err(|error| error.to_string())
+            })),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackDisplay {
+    pub title: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub library_id: Option<gz_library::TrackId>,
+    pub duration: Option<Duration>,
+}
+
 struct Reservation {
     id: ItemId,
     item: PlayItem,
-    path: PathBuf,
+    source: Source,
     failed: bool,
 }
 
 pub struct Player<E = Engine> {
     engine: Option<E>,
     index: Option<Arc<LibraryIndex>>,
+    discs: HashMap<char, (Arc<Disc>, Option<gz_cd::DiscMetadata>)>,
     queue: PlayQueue<PlayItem>,
     state: PlayState,
     position: Duration,
@@ -101,6 +155,7 @@ impl<E: PlaybackEngine> Player<E> {
         let player = Self {
             engine,
             index: None,
+            discs: HashMap::new(),
             queue,
             state: PlayState::Stopped,
             position: Duration::from_millis(position_ms),
@@ -126,8 +181,14 @@ impl<E: PlaybackEngine> Player<E> {
         self.active.as_ref().map(|active| active.id)
     }
 
-    pub fn library_ready(&self) -> bool {
-        self.index.is_some() && self.engine.is_some()
+    pub fn transport_ready(&self) -> bool {
+        self.engine.is_some() && self.current_available()
+    }
+
+    fn current_available(&self) -> bool {
+        self.queue
+            .current()
+            .is_some_and(|item| item.cd_drive().is_some() || self.index.is_some())
     }
 
     pub fn state(&self) -> PlayState {
@@ -144,7 +205,134 @@ impl<E: PlaybackEngine> Player<E> {
     }
 
     pub fn duration(&self) -> Option<Duration> {
-        self.duration
+        self.duration.or_else(|| match self.queue.current()? {
+            PlayItem::Library(id) => self
+                .index
+                .as_ref()?
+                .track_by_pid(id)?
+                .duration_ms
+                .map(Duration::from_millis),
+            PlayItem::Cd {
+                drive,
+                disc_id,
+                track,
+            } => {
+                let (disc, _) = self.discs.get(drive)?;
+                (disc.id == *disc_id)
+                    .then(|| disc.duration(*track))
+                    .flatten()
+            }
+        })
+    }
+
+    pub fn current_display(&self) -> Option<TrackDisplay> {
+        let duration = self.duration();
+        match self.queue.current()? {
+            PlayItem::Library(id) => {
+                let track = self.index.as_ref()?.track_by_pid(id)?;
+                Some(TrackDisplay {
+                    title: track.name.clone(),
+                    artist: track.artist.clone(),
+                    album: track.album.clone(),
+                    library_id: Some(track.id),
+                    duration,
+                })
+            }
+            PlayItem::Cd {
+                drive,
+                disc_id,
+                track,
+            } => {
+                let (disc, metadata) = self.discs.get(drive)?;
+                if disc.id != *disc_id {
+                    return None;
+                }
+                let metadata = metadata.as_ref();
+                let entry = metadata
+                    .and_then(|meta| meta.tracks.iter().find(|entry| entry.number == *track));
+                Some(TrackDisplay {
+                    title: entry
+                        .and_then(|entry| entry.title.clone())
+                        .unwrap_or_else(|| format!("トラック {track}")),
+                    artist: entry
+                        .and_then(|entry| entry.artist.clone())
+                        .or_else(|| metadata?.artist.clone()),
+                    album: Some(
+                        metadata
+                            .and_then(|meta| meta.album.clone())
+                            .unwrap_or_else(|| "オーディオ CD".into()),
+                    ),
+                    library_id: None,
+                    duration,
+                })
+            }
+        }
+    }
+
+    pub fn set_disc(&mut self, drive: char, disc: Option<Arc<Disc>>) {
+        if let Some((old, _)) = self.discs.remove(&drive) {
+            let removed = |item: &PlayItem| {
+                matches!(item, PlayItem::Cd { drive: letter, disc_id, .. }
+                    if *letter == drive && *disc_id == old.id)
+            };
+            let mut removed_current = false;
+            let mut changed = false;
+            for i in (0..self.queue.len()).rev() {
+                if removed(&self.queue.items()[i]) {
+                    removed_current |= self.queue.remove(i);
+                    changed = true;
+                }
+            }
+            self.failed.retain(|item| !removed(item));
+            if removed_current {
+                self.stop();
+            } else if changed {
+                self.changed();
+                self.reserve_next();
+            }
+        }
+        if let Some(disc) = disc {
+            self.discs.insert(drive, (disc, None));
+        }
+    }
+
+    pub fn set_disc_metadata(&mut self, drive: char, metadata: Option<gz_cd::DiscMetadata>) {
+        if let Some((_, current)) = self.discs.get_mut(&drive) {
+            *current = metadata;
+        }
+    }
+
+    pub fn saved_queue(&self) -> PlayQueue<PlayItem> {
+        let mut queue = self.queue.clone();
+        for i in (0..queue.len()).rev() {
+            if queue.items()[i].cd_drive().is_some() {
+                queue.remove(i);
+            }
+        }
+        queue
+    }
+
+    pub fn saved_position(&self) -> Duration {
+        if matches!(self.queue.current(), Some(PlayItem::Library(_))) {
+            self.position()
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn source(&self, item: &PlayItem) -> Option<Source> {
+        match item {
+            PlayItem::Library(_) => Some(Source::File(item.path(self.index.as_deref()?)?)),
+            PlayItem::Cd {
+                drive,
+                disc_id,
+                track,
+            } => Some(Source::Cd {
+                drive: *drive,
+                disc_id: disc_id.clone(),
+                track: *track,
+            }),
+        }
     }
 
     pub fn volume(&self) -> f32 {
@@ -160,12 +348,15 @@ impl<E: PlaybackEngine> Player<E> {
     }
 
     pub fn set_library(&mut self, index: Arc<LibraryIndex>) {
-        let restore = self.index.is_none();
+        let restore = self.index.is_none()
+            && self.active.is_none()
+            && matches!(self.queue.current(), Some(PlayItem::Library(_)));
         let mut removed_current = false;
         for i in (0..self.queue.len()).rev() {
-            if !self.queue.items()[i]
-                .track(&index)
-                .is_some_and(|track| track.playable && track.location.is_some())
+            if matches!(self.queue.items()[i], PlayItem::Library(_))
+                && !self.queue.items()[i]
+                    .track(&index)
+                    .is_some_and(|track| track.playable && track.location.is_some())
             {
                 removed_current |= self.queue.remove(i);
                 self.changed();
@@ -213,6 +404,18 @@ impl<E: PlaybackEngine> Player<E> {
         self.reserve_next();
     }
 
+    pub fn resume(&mut self) {
+        if self.state != PlayState::Playing {
+            self.toggle_play();
+        }
+    }
+
+    pub fn pause(&mut self) {
+        if self.state == PlayState::Playing {
+            self.toggle_play();
+        }
+    }
+
     pub fn toggle_play(&mut self) {
         match self.state {
             PlayState::Playing => {
@@ -225,7 +428,7 @@ impl<E: PlaybackEngine> Player<E> {
                 self.state = PlayState::Playing;
                 self.send(Command::Play);
             }
-            PlayState::Stopped if self.index.is_some() && !self.queue.is_empty() => {
+            PlayState::Stopped if self.current_available() => {
                 self.failed.clear();
                 self.load(self.position, false);
             }
@@ -234,14 +437,14 @@ impl<E: PlaybackEngine> Player<E> {
     }
 
     pub fn next(&mut self) {
-        if self.index.is_some() && self.queue.next_manual().is_some() {
+        if self.current_available() && self.queue.next_manual().is_some() {
             self.failed.clear();
             self.load(Duration::ZERO, false);
         }
     }
 
     pub fn previous(&mut self) {
-        if self.index.is_none() {
+        if !self.current_available() {
             return;
         }
         match self.queue.prev(self.position()) {
@@ -256,13 +459,7 @@ impl<E: PlaybackEngine> Player<E> {
 
     pub fn seek(&mut self, position: Duration) {
         if self.active.is_some() {
-            let end = self.duration.or_else(|| {
-                self.queue
-                    .current()?
-                    .track(self.index.as_deref()?)?
-                    .duration_ms
-                    .map(Duration::from_millis)
-            });
+            let end = self.duration();
             self.position = end.map_or(position, |end| position.min(end));
             self.send(Command::Seek(self.position));
             self.changed();
@@ -473,10 +670,7 @@ impl<E: PlaybackEngine> Player<E> {
         self.duration = None;
         self.position = position;
         self.state = PlayState::Stopped;
-        if let Some(path) = self
-            .queue
-            .current()
-            .and_then(|item| item.path(self.index.as_deref()?))
+        if let Some(source) = self.queue.current().and_then(|item| self.source(item))
             && self.engine.is_some()
         {
             let id = self.new_id();
@@ -492,7 +686,7 @@ impl<E: PlaybackEngine> Player<E> {
             };
             self.send(Command::Load {
                 id,
-                source: SourceSpec::File(path),
+                source: source.spec(),
                 start_at: position,
                 paused,
             });
@@ -503,31 +697,44 @@ impl<E: PlaybackEngine> Player<E> {
     }
 
     fn reserve_next(&mut self) {
-        if !self.active.as_ref().is_some_and(|active| active.started) {
+        let Some(active) = self.active.as_ref().filter(|active| active.started) else {
             return;
-        }
-        let candidate = self
-            .queue
-            .peek_auto()
-            .and_then(|item| Some((item, item.path(self.index.as_deref()?)?)));
-        if let Some((item, path)) = candidate {
+        };
+        let candidate = self.queue.peek_auto().and_then(|item| {
+            let source = self.source(item)?;
+            // 開くとすぐ先読みを始めるため、同じドライブへの予約は曲が終わるまで待つ。
+            // 予約を変更済みなら、エンジン側で旧予約が始まっている可能性もある。
+            if let Some(drive) = item.cd_drive()
+                && (self.queue.current().and_then(PlayItem::cd_drive) == Some(drive)
+                    || active.replaced_next
+                        && self.next.as_ref().is_none_or(|next| next.item != *item)
+                    || self.next.as_ref().is_some_and(|next| {
+                        next.item != *item && next.item.cd_drive() == Some(drive)
+                    }))
+            {
+                return None;
+            }
+            Some((item, source))
+        });
+        if let Some((item, source)) = candidate {
             if self
                 .next
                 .as_ref()
-                .is_some_and(|next| &next.item == item && next.path == path)
+                .is_some_and(|next| &next.item == item && next.source == source)
             {
                 return;
             }
             let item = item.clone();
             let id = self.new_id();
+            let spec = source.spec();
             let old = self.next.replace(Reservation {
                 id,
                 item,
-                path: path.clone(),
+                source,
                 failed: false,
             });
             self.mark_replaced(old);
-            self.send(Command::SetNext(Some((id, SourceSpec::File(path)))));
+            self.send(Command::SetNext(Some((id, spec))));
         } else if let Some(old) = self.next.take() {
             self.mark_replaced(Some(old));
             self.send(Command::SetNext(None));
@@ -542,7 +749,7 @@ impl<E: PlaybackEngine> Player<E> {
         }
     }
 
-    fn stop(&mut self) {
+    pub fn stop(&mut self) {
         self.active = None;
         self.next = None;
         self.position = Duration::ZERO;

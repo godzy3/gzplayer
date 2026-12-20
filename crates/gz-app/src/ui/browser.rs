@@ -14,17 +14,19 @@ pub(super) mod playlists;
 use playlists::{NameEdit, PlaylistCommand, PlaylistRef};
 
 use super::catalog::{Catalog, Location, Sorts};
+use super::cd::CdTab;
 use super::keys::Keys;
 use super::theme::{self, BODY, SECONDARY, SMALL, TEXT, TITLE};
 use super::track_list::{self, ListAction, Row, Selection};
 use crate::player::{PlayItem, Player};
 use crate::settings::Tab;
 
-const TABS: [(Tab, &str); 4] = [
+const TABS: [(Tab, &str); 5] = [
     (Tab::Albums, "アルバム"),
     (Tab::Artists, "アーティスト"),
     (Tab::Songs, "曲"),
     (Tab::Playlists, "プレイリスト"),
+    (Tab::Cd, "CD"),
 ];
 
 #[derive(Default)]
@@ -120,6 +122,7 @@ impl Browser {
 
     pub fn open_album(&mut self, index: &LibraryIndex, id: TrackId) {
         if let Some(album) = index.album_of(id) {
+            self.hide_cd();
             self.open(Location::Album(index.albums()[album].key.clone()));
         }
     }
@@ -143,6 +146,7 @@ impl Browser {
         load_state: LoadState,
         keys: Keys,
         player: &mut Player,
+        cd: &mut CdTab,
     ) -> Option<BrowserAction> {
         if keys.back {
             self.cancel_name_edit();
@@ -164,7 +168,11 @@ impl Browser {
 
         let compact = !self.history.is_empty() && ui.available_height() < 105.0;
         if !compact {
-            self.tabs(ui);
+            self.tabs(ui, cd.available());
+        }
+        if self.tab() == Tab::Cd {
+            cd.show(ui, keys, player);
+            return None;
         }
         let index = if let Some(index) = index {
             index
@@ -278,18 +286,29 @@ impl Browser {
         None
     }
 
-    fn tabs(&mut self, ui: &mut Ui) {
+    pub fn hide_cd(&mut self) {
+        if self.tab() == Tab::Cd {
+            self.switch_tab(0);
+        }
+    }
+
+    fn tabs(&mut self, ui: &mut Ui, cd_available: bool) {
+        let tabs = &TABS[..TABS.len() - usize::from(!cd_available)];
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            let labels = std::array::from_fn::<_, { TABS.len() }, _>(|i| {
-                let color = if self.tab == i { TEXT } else { SECONDARY };
-                ui.fonts_mut(|fonts| {
-                    fonts.layout_no_wrap(TABS[i].1.into(), FontId::proportional(BODY), color)
+            let labels: Vec<_> = tabs
+                .iter()
+                .enumerate()
+                .map(|(i, &(_, name))| {
+                    let color = if self.tab == i { TEXT } else { SECONDARY };
+                    ui.fonts_mut(|fonts| {
+                        fonts.layout_no_wrap(name.into(), FontId::proportional(BODY), color)
+                    })
                 })
-            });
+                .collect();
             let text_width: f32 = labels.iter().map(|label| label.size().x).sum();
-            let extra = ((ui.available_width() - text_width) / TABS.len() as f32).max(0.0);
-            for (i, (label, &(_, name))) in labels.into_iter().zip(&TABS).enumerate() {
+            let extra = ((ui.available_width() - text_width) / tabs.len() as f32).max(0.0);
+            for (i, (label, &(_, name))) in labels.into_iter().zip(tabs).enumerate() {
                 let (rect, response) =
                     ui.allocate_exact_size(Vec2::new(label.size().x + extra, 26.0), Sense::click());
                 if response.hovered() {
@@ -305,6 +324,7 @@ impl Browser {
                 }
                 if response.on_hover_text(format!("{name}を表示")).clicked() && i != self.tab {
                     self.switch_tab(i);
+                    ui.memory_mut(|memory| memory.surrender_focus(Self::search_id()));
                 }
             }
         });

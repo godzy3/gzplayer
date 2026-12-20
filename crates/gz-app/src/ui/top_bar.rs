@@ -5,10 +5,10 @@ use std::time::Duration;
 use eframe::egui::{self, FontId, Pos2, Rect, Sense, Ui, Vec2};
 use egui_phosphor::regular as icon;
 use gz_audio::{ItemId, PlayState, RepeatMode};
-use gz_library::{LibraryIndex, Track, TrackId};
+use gz_library::TrackId;
 
 use super::theme::{self, ACCENT, SECONDARY, SMALL, SURFACE, TEXT, TITLE};
-use crate::player::Player;
+use crate::player::{Player, TrackDisplay};
 
 pub const HEIGHT: f32 = 92.0;
 
@@ -30,15 +30,20 @@ impl TopBar {
         &mut self,
         ui: &mut Ui,
         player: &mut Player,
-        index: Option<&LibraryIndex>,
         mini: bool,
         always_on_top: bool,
     ) -> Option<TopAction> {
-        let track = index.and_then(|index| player.queue().current()?.track(index));
+        let track = player.current_display();
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), HEIGHT), Sense::hover());
-        let action = metadata(ui, band(rect, 0.0, 36.0), track, mini, always_on_top);
-        self.seek(ui, band(rect, 37.0, 19.0), player, track);
+        let action = metadata(
+            ui,
+            band(rect, 0.0, 36.0),
+            track.as_ref(),
+            mini,
+            always_on_top,
+        );
+        self.seek(ui, band(rect, 37.0, 19.0), player);
         let mut controls_ui = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt("transport-buttons")
@@ -48,11 +53,9 @@ impl TopBar {
         action
     }
 
-    fn seek(&mut self, ui: &mut Ui, rect: Rect, player: &mut Player, track: Option<&Track>) {
+    fn seek(&mut self, ui: &mut Ui, rect: Rect, player: &mut Player) {
         let active = player.active_id();
-        let duration = player
-            .duration()
-            .or_else(|| track?.duration_ms.map(Duration::from_millis));
+        let duration = player.duration();
         if self.drag.is_some_and(|(id, _)| Some(id) != active) {
             self.drag = None;
         }
@@ -143,7 +146,7 @@ impl TopBar {
 fn metadata(
     ui: &mut Ui,
     rect: Rect,
-    track: Option<&Track>,
+    track: Option<&TrackDisplay>,
     mini: bool,
     always_on_top: bool,
 ) -> Option<TopAction> {
@@ -151,7 +154,7 @@ fn metadata(
     let title = band(text_area, 0.0, 19.0);
     let subtitle = band(text_area, 19.0, 17.0);
     let name = track.map_or("曲が選ばれていません", |track| {
-        track.name.as_str()
+        track.title.as_str()
     });
     if theme::paint_text(ui, title, name, FontId::proportional(TITLE), TEXT, false) {
         ui.interact(title, ui.scope_id().with("title"), Sense::hover())
@@ -167,7 +170,11 @@ fn metadata(
         let response = ui.interact(
             subtitle,
             ui.scope_id().with("current-album"),
-            Sense::click(),
+            if track.library_id.is_some() {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
         );
         let clipped = theme::paint_text(
             ui,
@@ -177,14 +184,18 @@ fn metadata(
             if response.hovered() { TEXT } else { SECONDARY },
             false,
         );
-        if response.clicked() {
-            action = Some(TopAction::OpenAlbum(track.id));
+        if let Some(id) = track.library_id {
+            if response.clicked() {
+                action = Some(TopAction::OpenAlbum(id));
+            }
+            response.on_hover_text(if clipped {
+                format!("{details}\nアルバムを開く")
+            } else {
+                "アルバムを開く".into()
+            });
+        } else if clipped {
+            response.on_hover_text(details);
         }
-        response.on_hover_text(if clipped {
-            format!("{details}\nアルバムを開く")
-        } else {
-            "アルバムを開く".into()
-        });
     }
 
     let button_rect = Rect::from_min_max(Pos2::new(text_area.right() + 4.0, rect.top()), rect.max);
@@ -237,7 +248,7 @@ fn metadata(
 
 fn controls(ui: &mut Ui, player: &mut Player) {
     let playing = player.state() == PlayState::Playing;
-    let enabled = !player.queue().is_empty() && player.library_ready();
+    let enabled = player.transport_ready();
     ui.spacing_mut().item_spacing.x = 2.0;
     if theme::icon_button(
         ui,
