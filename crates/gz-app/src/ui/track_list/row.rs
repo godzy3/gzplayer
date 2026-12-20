@@ -219,7 +219,7 @@ fn text_lines(
     secondary: egui::Color32,
     right: &str,
 ) -> bool {
-    let font = FontId::monospace(SMALL);
+    let font = FontId::proportional(SMALL);
     let right_width = ui.fonts_mut(|fonts| {
         fonts
             .layout_no_wrap(right.to_owned(), font.clone(), secondary)
