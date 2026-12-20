@@ -1,0 +1,13 @@
+[package]
+name = "gz-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "gzplayer"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.38.1"
