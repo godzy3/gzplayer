@@ -23,6 +23,10 @@ pub enum StorageError {
 
 /// `%APPDATA%\gzplayer`。取得できなければ `None`
 pub fn app_data_dir() -> Option<PathBuf> {
+    // 動作確認で普段の設定を汚さないよう、保存先を変えられる
+    if let Some(dir) = std::env::var_os("GZPLAYER_DATA_DIR").filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
     dirs::config_dir().map(|d| d.join("gzplayer"))
 }
 
