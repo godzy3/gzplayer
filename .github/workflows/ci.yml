@@ -7,7 +7,14 @@ jobs:
   check:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout は SHA-1 前提で、このリポジトリ（SHA-256）を取得できないため手で取得する
+      - name: Checkout (sha256)
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
