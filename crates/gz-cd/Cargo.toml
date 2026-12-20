@@ -6,3 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+encoding_rs = "0.8.44"
+rodio = { version = "0.23.0", default-features = false }
+thiserror = "2.0.21"
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Security", "Win32_Devices"] }
