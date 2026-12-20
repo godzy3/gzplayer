@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cd_service;
 mod library_service;
+mod media_keys;
 mod persistence;
 mod player;
 mod settings;
@@ -56,14 +58,16 @@ fn main() -> eframe::Result<()> {
             cc.egui_ctx.set_fonts(fonts);
             restore_position(cc, state.window.as_ref());
             let engine = gz_audio::Engine::spawn().ok();
-            Ok(Box::new(ui::App::new(
+            let mut app = ui::App::new(
                 &cc.egui_ctx,
-                dir,
+                dir.clone(),
                 settings,
                 state,
                 engine,
                 playlists,
-            )))
+            );
+            app.connect_desktop_playback(cc, dir);
+            Ok(Box::new(app))
         }),
     )
 }

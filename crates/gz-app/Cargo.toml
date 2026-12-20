@@ -13,9 +13,13 @@ path = "src/main.rs"
 eframe = "0.38.1"
 egui-phosphor = "0.15"
 gz-audio = { version = "0.1.0", path = "../gz-audio" }
+gz-cd = { version = "0.1.0", path = "../gz-cd" }
 gz-library = { version = "0.1.0", path = "../gz-library" }
 rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+souvlaki = { version = "0.9.3", default-features = false }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", default-features = false, features = ["eframe", "wgpu"] }

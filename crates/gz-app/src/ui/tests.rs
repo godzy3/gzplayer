@@ -1,15 +1,19 @@
 //! 画面を出さずに、本物の `App` をマウスとキーで操作する。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2};
 use egui_kittest::{Harness, kittest::Queryable};
 use gz_audio::Engine;
+use gz_cd::{CdError, CdText, Toc, TocTrack};
 use gz_library::user_playlists::UserPlaylists;
 
 use super::App;
+use crate::cd_service::{CdService, Drives};
 use crate::player::PlayItem;
 use crate::settings::{AppState, Settings};
 
@@ -179,6 +183,57 @@ impl Screen<'_> {
     }
 }
 
+struct FakeDrive {
+    connected: Arc<AtomicBool>,
+    inserted: Arc<AtomicBool>,
+    toc: Toc,
+}
+
+impl Drives for FakeDrive {
+    fn list(&self) -> Vec<char> {
+        if self.connected.load(Ordering::SeqCst) {
+            vec!['Q']
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn present(&self, _: char) -> bool {
+        self.inserted.load(Ordering::SeqCst)
+    }
+
+    fn toc(&self, _: char) -> Result<Toc, CdError> {
+        Ok(self.toc.clone())
+    }
+
+    fn text(&self, _: char) -> Option<CdText> {
+        None
+    }
+}
+
+/// 曲の長さ（1/75 秒単位）を順に並べた音楽 CD。
+fn toc(sectors: &[u32]) -> Toc {
+    let mut leadout_lba = 0;
+    let tracks: Vec<_> = (1..)
+        .zip(sectors)
+        .map(|(number, length)| {
+            let start_lba = leadout_lba;
+            leadout_lba += length;
+            TocTrack {
+                number,
+                start_lba,
+                is_audio: true,
+            }
+        })
+        .collect();
+    Toc {
+        first_track: 1,
+        last_track: tracks.len() as u8,
+        tracks,
+        leadout_lba,
+    }
+}
+
 /// 手元のライブラリを読み取り専用で開き、主な画面を画像に残す。
 /// `GZPLAYER_TOUR=<出力先> cargo test -p gz-app tour -- --ignored`
 #[test]
@@ -275,6 +330,28 @@ fn tour() {
     );
     s.wait(100);
     shot(&mut s, "own_track_menu");
+    s.key(Modifiers::NONE, Key::Escape);
+    // L.D.K. と同じ曲の長さの CD を入れ、曲名が付くことを見る。
+    let index = s.app().library.clone().unwrap();
+    let album = &index.albums()[index.find_albums("l.d.k", Default::default())[0]];
+    let sectors: Vec<u32> = album
+        .track_ids
+        .iter()
+        .filter_map(|id| Some((index.track(*id)?.duration_ms? * 75 / 1000) as u32))
+        .collect();
+    let drive = FakeDrive {
+        connected: Arc::new(AtomicBool::new(true)),
+        inserted: Arc::new(AtomicBool::new(true)),
+        toc: toc(&sectors),
+    };
+    let service = CdService::spawn(drive, Some(dir.path().to_owned()), Arc::new(|| {})).unwrap();
+    service.set_library(index);
+    s.harness.state_mut().cd.service = Some(service);
+    s.wait(100);
+    s.click(335.0, 113.0);
+    shot(&mut s, "cd");
+    s.wait(3000);
+    shot(&mut s, "cd_named");
 }
 
 const TRACKS: [(&str, &str, u32); 4] = [
@@ -546,4 +623,102 @@ fn unreadable_playlist_data_is_preserved_when_edited() {
     );
     drop(s);
     assert_eq!(std::fs::read(&file).unwrap(), contents);
+}
+
+#[test]
+fn cd_insertion_lists_tracks_and_ejection_removes_them_from_the_queue() {
+    use crate::settings::Tab;
+
+    let inserted = Arc::new(AtomicBool::new(false));
+    let connected = Arc::new(AtomicBool::new(true));
+    let drive = FakeDrive {
+        connected: Arc::clone(&connected),
+        inserted: Arc::clone(&inserted),
+        toc: toc(&[7_500, 15_000]),
+    };
+    let harness = Harness::builder()
+        .with_size([360.0, 540.0])
+        .allow_missing_glyphs()
+        .build_eframe(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            let mut app = App::new(
+                &cc.egui_ctx,
+                None,
+                Settings::default(),
+                AppState::default(),
+                None,
+                Ok(UserPlaylists::default()),
+            );
+            // キャッシュ用ディレクトリを渡さず、照会も音源のオープンも行わない。
+            app.cd.service = Some(
+                CdService::start(
+                    drive,
+                    None,
+                    Arc::new(move || ctx.request_repaint()),
+                    Duration::from_millis(20),
+                )
+                .unwrap(),
+            );
+            app
+        });
+    let mut screen = Screen { harness };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !screen.app().cd.available() {
+        assert!(Instant::now() < deadline, "光学ドライブを検出できない");
+        screen.wait(20);
+    }
+    screen.click(322.0, 113.0);
+    assert_eq!(screen.app().browser.tab(), Tab::Cd);
+    screen.key(Modifiers::NONE, Key::ArrowDown);
+    screen.key(Modifiers::NONE, Key::Enter);
+    assert!(screen.app().player.queue().is_empty());
+
+    inserted.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while screen.app().player.queue().is_empty() {
+        assert!(Instant::now() < deadline, "CD の行を選択できない");
+        screen.wait(20);
+        screen.key(Modifiers::NONE, Key::ArrowDown);
+        screen.key(Modifiers::NONE, Key::Enter);
+    }
+    assert!(matches!(
+        screen.app().player.queue().items(),
+        [
+            PlayItem::Cd {
+                drive: 'Q',
+                track: 1,
+                ..
+            },
+            PlayItem::Cd {
+                drive: 'Q',
+                track: 2,
+                ..
+            }
+        ]
+    ));
+    let display = screen.app().player.current_display().unwrap();
+    assert_eq!(display.title, "トラック 1");
+    assert_eq!(display.duration, Some(Duration::from_secs(100)));
+
+    inserted.store(false, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !screen.app().player.queue().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "取り出した CD がキューに残っている"
+        );
+        screen.wait(20);
+    }
+    assert_eq!(screen.app().browser.tab(), Tab::Cd);
+
+    connected.store(false, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while screen.app().browser.tab() == Tab::Cd {
+        assert!(
+            Instant::now() < deadline,
+            "光学ドライブの切断後も CD タブが残っている"
+        );
+        screen.wait(20);
+    }
+    assert_eq!(screen.app().browser.tab(), Tab::Albums);
 }

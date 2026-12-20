@@ -139,6 +139,123 @@ fn finish(player: &mut Player<FakeEngine>, id: ItemId) {
     player.poll();
 }
 
+fn cd_item(drive: char, track: u8) -> PlayItem {
+    PlayItem::Cd {
+        drive,
+        disc_id: "test-disc".into(),
+        track,
+    }
+}
+
+#[test]
+fn cd_on_same_drive_waits_until_the_current_track_ends() {
+    let mut player = Player::new(Some(FakeEngine::new()), PlayQueue::new(), 0.8, 0);
+    engine(&player).take();
+    player.play(
+        vec![cd_item('Q', 1), cd_item('Q', 2), cd_item('R', 1)],
+        0,
+        false,
+    );
+    let commands = engine(&player).take();
+    let [
+        Command::Load {
+            id,
+            source: SourceSpec::Custom(_),
+            ..
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("CD の音源を要求していない");
+    };
+    let id = *id;
+    start(&mut player, id);
+    assert!(engine(&player).take().is_empty());
+    finish(&mut player, id);
+    assert_eq!(player.queue().current(), Some(&cd_item('Q', 2)));
+
+    let commands = engine(&player).take();
+    let [
+        Command::Load {
+            id,
+            source: SourceSpec::Custom(_),
+            ..
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("曲が終わってから同じドライブの次の曲を開く");
+    };
+    start(&mut player, *id);
+    assert!(matches!(
+        engine(&player).take().as_slice(),
+        [Command::SetNext(Some((_, SourceSpec::Custom(_))))]
+    ));
+}
+
+#[test]
+fn cd_ejection_stops_playback_and_leaves_other_items_in_the_queue() {
+    let mut player = Player::new(Some(FakeEngine::new()), PlayQueue::new(), 0.8, 0);
+    let disc = Arc::new(Disc {
+        id: "test-disc".into(),
+        toc: gz_cd::Toc {
+            first_track: 1,
+            last_track: 1,
+            tracks: vec![],
+            leadout_lba: 75,
+        },
+    });
+    player.set_disc('Q', Some(disc));
+    player.play(
+        vec![cd_item('Q', 1), item("a"), cd_item('R', 1), cd_item('Q', 2)],
+        0,
+        false,
+    );
+    engine(&player).take();
+    player.set_disc('Q', None);
+    assert_eq!(player.queue().items(), &[item("a"), cd_item('R', 1)]);
+    assert_eq!(player.state(), PlayState::Stopped);
+    assert!(matches!(engine(&player).take().as_slice(), [Command::Stop]));
+}
+
+#[test]
+fn cd_snapshot_keeps_the_relative_shuffle_order_and_library_position() {
+    let mut queue = PlayQueue::new();
+    queue.set_shuffle(true, &mut |_| 0);
+    queue.set_items(
+        vec![
+            item("a"),
+            cd_item('Q', 1),
+            item("b"),
+            cd_item('R', 1),
+            item("c"),
+        ],
+        2,
+        &mut |_| 0,
+    );
+    let player = Player::<FakeEngine>::new(None, queue.clone(), 0.8, 311);
+    let mut expected = Vec::new();
+    while let Some(current) = queue.current() {
+        if matches!(current, PlayItem::Library(_)) {
+            expected.push(current.clone());
+        }
+        if queue.next_manual().is_none() {
+            break;
+        }
+    }
+    let mut saved = player.saved_queue();
+    assert!(saved.is_consistent());
+    assert_eq!(player.saved_position(), Duration::from_millis(311));
+    for item in expected {
+        assert_eq!(saved.current(), Some(&item));
+        saved.next_manual();
+    }
+    assert!(
+        saved
+            .items()
+            .iter()
+            .all(|item| matches!(item, PlayItem::Library(_)))
+    );
+}
+
 fn error(player: &mut Player<FakeEngine>, id: ItemId) {
     engine(player).emit(Event::Error {
         id: Some(id),
