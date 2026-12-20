@@ -256,10 +256,10 @@ impl<T: Clone + PartialEq> PlayQueue<T> {
                 // 末尾だったので前の曲へ
                 self.cursor = Some(order_pos - 1);
             }
-        } else if let Some(c) = self.cursor {
-            if c > order_pos {
-                self.cursor = Some(c - 1);
-            }
+        } else if let Some(c) = self.cursor
+            && c > order_pos
+        {
+            self.cursor = Some(c - 1);
         }
         was_current
     }
