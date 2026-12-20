@@ -11,6 +11,7 @@ pub struct Keys {
     pub back: bool,
     pub move_row: Option<(bool, bool)>,
     pub enter: bool,
+    pub delete: bool,
     pub toggle_mini: bool,
 }
 
@@ -67,7 +68,8 @@ pub fn read(ctx: &egui::Context, mini: bool, search_focused: bool, player: &mut 
                 Key::ArrowDown | Key::ArrowUp if !mini && (plain || shift) => {
                     keys.move_row = Some((*key == Key::ArrowDown, shift));
                 }
-                Key::Enter if !mini && plain => keys.enter |= !repeat,
+                Key::Enter if !mini && plain && !popup_open => keys.enter |= !repeat,
+                Key::Delete if !mini && plain && !popup_open => keys.delete |= !repeat,
                 _ => return true,
             }
             false

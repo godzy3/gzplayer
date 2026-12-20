@@ -9,6 +9,7 @@ use eframe::egui;
 pub enum DesktopEvent {
     LibrarySelected(Option<PathBuf>),
     RevealFailed,
+    PlaylistExported(Option<bool>),
 }
 
 pub struct Desktop {
@@ -29,7 +30,10 @@ impl Desktop {
 
     pub fn try_recv(&mut self) -> Option<DesktopEvent> {
         let event = self.results.try_recv().ok()?;
-        if matches!(event, DesktopEvent::LibrarySelected(_)) {
+        if matches!(
+            event,
+            DesktopEvent::LibrarySelected(_) | DesktopEvent::PlaylistExported(_)
+        ) {
             self.dialog_open = false;
         }
         Some(event)
@@ -51,6 +55,36 @@ impl Desktop {
                     dialog = dialog.set_directory(dir);
                 }
                 let _ = outgoing.send(DesktopEvent::LibrarySelected(dialog.pick_file()));
+                wake.request_repaint();
+            })
+            .is_ok();
+        self.dialog_open
+    }
+
+    pub fn export_playlist(&mut self, ctx: &egui::Context, name: &str, contents: String) -> bool {
+        if self.dialog_open {
+            return true;
+        }
+        let stem = name.replace(['<', '>', ':', '"', '/', '\\', '|', '?', '*'], "_");
+        let stem: String = stem.chars().filter(|ch| !ch.is_control()).collect();
+        let file_name = format!("{}.m3u8", stem.trim_end_matches(['.', ' ']));
+        let outgoing = self.outgoing.clone();
+        let wake = ctx.clone();
+        self.dialog_open = thread::Builder::new()
+            .name("gz-playlist-export".into())
+            .spawn(move || {
+                let result = rfd::FileDialog::new()
+                    .set_title("M3U8 に書き出す")
+                    .set_file_name(file_name)
+                    .add_filter("M3U8", &["m3u8"])
+                    .save_file()
+                    .map(|path| {
+                        path.extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("m3u8"))
+                            && std::fs::write(path, contents.as_bytes()).is_ok()
+                    });
+                let _ = outgoing.send(DesktopEvent::PlaylistExported(result));
                 wake.request_repaint();
             })
             .is_ok();

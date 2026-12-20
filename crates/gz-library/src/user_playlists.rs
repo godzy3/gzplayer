@@ -28,12 +28,34 @@ impl UserPlaylists {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("playlists.json");
         let mut me: Self = load_or_default(&path);
-        if let Some(max_id) = me.playlists.iter().map(|p| p.id).max()
-            && me.next_id <= max_id
-        {
-            me.next_id = max_id + 1;
-        }
+        me.repair_next_id();
         me
+    }
+
+    /// 読み込みに失敗したファイルを既定値で上書きしないよう、呼び出し元にエラーを返す。
+    pub fn try_load(dir: &Path) -> Result<Self, StorageError> {
+        let mut playlists: Self = match std::fs::File::open(dir.join("playlists.json")) {
+            Ok(file) => serde_json::from_reader(std::io::BufReader::new(file))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) => return Err(error.into()),
+        };
+        playlists.repair_next_id();
+        if playlists.next_id == u64::MAX {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "プレイリストの ID が上限に達しています",
+            )
+            .into());
+        }
+        Ok(playlists)
+    }
+
+    fn repair_next_id(&mut self) {
+        if let Some(max_id) = self.playlists.iter().map(|p| p.id).max()
+            && self.next_id <= max_id
+        {
+            self.next_id = max_id.saturating_add(1);
+        }
     }
 
     /// `dir/playlists.json` に保存する。

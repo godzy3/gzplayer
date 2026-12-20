@@ -5,8 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2};
-use egui_kittest::Harness;
+use egui_kittest::{Harness, kittest::Queryable};
 use gz_audio::Engine;
+use gz_library::user_playlists::UserPlaylists;
 
 use super::App;
 use crate::player::PlayItem;
@@ -27,16 +28,22 @@ impl Screen<'_> {
             volume: 0.0,
             ..AppState::load(&dir)
         };
+        let playlists = UserPlaylists::try_load(&dir);
         let mut builder = Harness::builder()
             .with_size([360.0, 540.0])
-            .with_step_dt(0.02);
+            .with_step_dt(0.02)
+            .allow_missing_glyphs();
         if render {
             // 曲名には日本語フォントに無い文字もありうる。
-            builder = builder.wgpu().allow_missing_glyphs();
+            builder = builder.wgpu();
         }
         let harness = builder.build_eframe(move |cc| {
-            cc.egui_ctx.set_fonts(super::fonts::load());
-            App::new(&cc.egui_ctx, Some(dir), settings, state, engine)
+            cc.egui_ctx.set_fonts(if render {
+                super::fonts::load()
+            } else {
+                super::fonts::for_system_root(None)
+            });
+            App::new(&cc.egui_ctx, Some(dir), settings, state, engine, playlists)
         });
         let mut screen = Self { harness };
         let limit = Instant::now() + Duration::from_secs(10);
@@ -103,6 +110,53 @@ impl Screen<'_> {
         self.harness.run_steps(3);
     }
 
+    fn at_label(&mut self, name: &str) -> Pos2 {
+        self.harness.run_steps(2);
+        self.harness.get_by_label(name).rect().center()
+    }
+
+    fn press_label(&mut self, name: &str, button: PointerButton, modifiers: Modifiers) {
+        let pos = self.at_label(name);
+        self.press(pos, button, modifiers);
+    }
+
+    fn choose(&mut self, label: &str) {
+        self.press_label(label, PointerButton::Primary, Modifiers::NONE);
+    }
+
+    fn menu(&mut self, row: &str) {
+        self.press_label(row, PointerButton::Secondary, Modifiers::NONE);
+    }
+
+    fn playlist_tab(&mut self) {
+        self.press(pos2(297.0, 113.0), PointerButton::Primary, Modifiers::NONE);
+    }
+
+    fn drag(&mut self, from: Pos2, to: Pos2) {
+        self.harness.hover_at(from);
+        self.harness.run_steps(1);
+        self.harness.event(Event::PointerButton {
+            pos: from,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        self.harness.run_steps(1);
+        self.harness.hover_at(to);
+        self.harness.run_steps(2);
+        self.harness.event(Event::PointerButton {
+            pos: to,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        self.harness.run_steps(2);
+    }
+
+    fn playlists(&self) -> &UserPlaylists {
+        &self.app().browser.playlists
+    }
+
     fn queue(&self) -> Vec<String> {
         let index = self.app().library.as_deref().unwrap();
         let names = self.app().player.queue().items().iter();
@@ -148,6 +202,19 @@ fn tour() {
             app.player.queue().len()
         );
     };
+    let add = |s: &mut Screen| {
+        let index = s.app().library.clone().unwrap();
+        let mut ids: Vec<String> = index.albums()[1]
+            .track_ids
+            .iter()
+            .filter_map(|id| Some(index.track(*id)?.persistent_id.clone()))
+            .collect();
+        ids.insert(3, "FFFFFFFFFFFFFFFF".into());
+        let lists = &mut s.harness.state_mut().browser.playlists;
+        lists.create_from("夜に聴く", ids);
+        lists.create("作業用");
+    };
+    add(&mut s);
     shot(&mut s, "albums");
     s.click(120.0, 210.0);
     shot(&mut s, "album_detail");
@@ -180,6 +247,34 @@ fn tour() {
     s.key(Modifiers::NONE, Key::Escape);
     s.click(335.0, 26.0);
     shot(&mut s, "menu");
+    s.key(Modifiers::NONE, Key::Escape);
+    s.click(297.0, 113.0);
+    shot(&mut s, "own_playlists");
+    s.press(
+        pos2(120.0, 192.0),
+        PointerButton::Secondary,
+        Modifiers::NONE,
+    );
+    s.wait(100);
+    shot(&mut s, "own_menu");
+    s.key(Modifiers::NONE, Key::Escape);
+    s.click(120.0, 192.0);
+    shot(&mut s, "own_tracks");
+    s.harness.drag_at(pos2(120.0, 220.0));
+    s.harness.run_steps(1);
+    s.harness.hover_at(pos2(120.0, 300.0));
+    s.wait(50);
+    shot(&mut s, "own_dragging");
+    s.harness.drop_at(pos2(120.0, 300.0));
+    s.wait(50);
+    shot(&mut s, "own_moved");
+    s.press(
+        pos2(120.0, 220.0),
+        PointerButton::Secondary,
+        Modifiers::NONE,
+    );
+    s.wait(100);
+    shot(&mut s, "own_track_menu");
 }
 
 const TRACKS: [(&str, &str, u32); 4] = [
@@ -209,7 +304,13 @@ fn write_library(dir: &Path) -> PathBuf {
     let path = dir.join("library.xml");
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
-         <key>Tracks</key><dict>{tracks}</dict><key>Playlists</key><array/></dict></plist>"
+         <key>Tracks</key><dict>{tracks}</dict><key>Playlists</key><array><dict>\
+         <key>Name</key><string>Road Mix</string><key>Playlist ID</key><integer>1</integer>\
+         <key>Playlist Items</key><array>\
+         <dict><key>Track ID</key><integer>3</integer></dict>\
+         <dict><key>Track ID</key><integer>1</integer></dict>\
+         <dict><key>Track ID</key><integer>3</integer></dict>\
+         </array></dict></array></dict></plist>"
     );
     std::fs::write(&path, xml).unwrap();
     path
@@ -277,4 +378,172 @@ fn queue_survives_a_restart() {
     let s = open_fixture(dir.path());
     assert_eq!(s.queue(), TRACKS.map(|(name, ..)| name));
     assert_eq!(s.current().as_deref(), Some("Second Song"));
+}
+
+fn pid(n: u32) -> String {
+    format!("{n:016X}")
+}
+
+#[test]
+fn playlist_create_add_reorder_remove_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open_fixture(dir.path());
+    s.playlist_tab();
+    s.choose("新規プレイリスト");
+    s.text("Favorites");
+    s.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(s.playlists().list()[0].name, "Favorites");
+
+    s.press(pos2(222.0, 113.0), PointerButton::Primary, Modifiers::NONE);
+    s.choose("Closing");
+    s.press_label("Opening", PointerButton::Primary, Modifiers::CTRL);
+    s.press_label("Second Song", PointerButton::Primary, Modifiers::CTRL);
+    s.menu("Opening");
+    s.choose("プレイリストに追加");
+    s.choose("Favorites");
+    assert_eq!(s.playlists().list()[0].tracks, [pid(4), pid(1), pid(2)]);
+    assert_eq!(
+        s.app().notice.as_ref().unwrap().0,
+        "Favorites に 3 曲を追加しました"
+    );
+
+    s.playlist_tab();
+    s.choose("Favorites");
+    let from = s.at_label("Closing");
+    let after = s.at_label("Second Song") + eframe::egui::vec2(0.0, 8.0);
+    s.drag(from, after);
+    assert_eq!(s.playlists().list()[0].tracks, [pid(1), pid(2), pid(4)]);
+    s.menu("Second Song");
+    s.choose("プレイリストから外す");
+    assert_eq!(s.playlists().list()[0].tracks, [pid(1), pid(4)]);
+
+    drop(s);
+    let s = open_fixture(dir.path());
+    assert_eq!(s.playlists().list()[0].name, "Favorites");
+    assert_eq!(s.playlists().list()[0].tracks, [pid(1), pid(4)]);
+}
+
+#[test]
+fn playlist_missing_track_stays_and_duplicate_occurrences_keep_their_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut playlists = UserPlaylists::default();
+    playlists.create_from("Duplicates", vec![pid(1), pid(99), pid(2), pid(1)]);
+    playlists.save(dir.path()).unwrap();
+    let mut s = open_fixture(dir.path());
+    s.playlist_tab();
+    s.choose("Duplicates");
+    s.at_label("見つからない曲");
+    assert_eq!(
+        s.playlists().list()[0].tracks,
+        [pid(1), pid(99), pid(2), pid(1)]
+    );
+
+    let positions = |s: &Screen<'_>| {
+        let mut positions = s
+            .harness
+            .get_all_by_label("Opening")
+            .map(|node| node.rect().center())
+            .collect::<Vec<_>>();
+        positions.sort_by(|a, b| a.y.total_cmp(&b.y));
+        positions
+    };
+    let occurrences = positions(&s);
+    s.press(occurrences[1], PointerButton::Primary, Modifiers::NONE);
+    s.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(s.queue(), ["Opening", "Second Song", "Opening"]);
+    assert_eq!(s.app().player.queue().current_index(), Some(2));
+
+    s.key(Modifiers::CTRL, Key::F);
+    s.text("Opening");
+    let occurrences = positions(&s);
+    s.drag(
+        occurrences[0],
+        occurrences[1] + eframe::egui::vec2(0.0, 8.0),
+    );
+    assert_eq!(
+        s.playlists().list()[0].tracks,
+        [pid(1), pid(99), pid(2), pid(1)]
+    );
+    s.press(occurrences[1], PointerButton::Primary, Modifiers::NONE);
+    s.key(Modifiers::NONE, Key::Delete);
+    assert_eq!(s.playlists().list()[0].tracks, [pid(1), pid(99), pid(2)]);
+    s.key(Modifiers::NONE, Key::Escape);
+    s.choose("見つからない曲");
+    s.key(Modifiers::NONE, Key::Delete);
+    assert_eq!(s.playlists().list()[0].tracks, [pid(1), pid(2)]);
+}
+
+#[test]
+fn itunes_playlist_can_be_duplicated_in_its_original_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open_fixture(dir.path());
+    s.playlist_tab();
+    s.menu("Road Mix");
+    s.choose("複製して自作にする");
+    assert_eq!(s.playlists().list()[0].name, "Road Mix");
+    assert_eq!(s.playlists().list()[0].tracks, [pid(3), pid(1), pid(3)]);
+    assert_eq!(
+        s.app().library.as_ref().unwrap().playlists()[0].track_ids,
+        [3, 1, 3]
+    );
+}
+
+#[test]
+fn playlist_add_to_new_retains_tracks_when_naming_is_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open_fixture(dir.path());
+    s.press(pos2(222.0, 113.0), PointerButton::Primary, Modifiers::NONE);
+    s.menu("Opening");
+    s.choose("プレイリストに追加");
+    s.choose("新規…");
+    assert_eq!(s.app().browser.tab(), crate::settings::Tab::Playlists);
+    assert!(s.app().browser.editing_name());
+    s.text("Discarded name");
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(!s.app().browser.editing_name());
+    assert_eq!(s.playlists().list()[0].name, "新しいプレイリスト");
+    assert_eq!(s.playlists().list()[0].tracks, [pid(1)]);
+}
+
+#[test]
+fn playlist_header_can_rename_and_delete_requires_a_second_click() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut playlists = UserPlaylists::default();
+    playlists.create_from("Before", vec![pid(1)]);
+    playlists.save(dir.path()).unwrap();
+
+    let mut s = open_fixture(dir.path());
+    s.playlist_tab();
+    s.choose("Before");
+    s.choose("プレイリストの操作");
+    s.choose("名前を変更");
+    s.text("After");
+    s.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(s.playlists().list()[0].name, "After");
+    s.choose("プレイリストの操作");
+    s.choose("削除");
+    assert_eq!(s.playlists().list().len(), 1);
+    s.choose("もう一度押すと削除");
+    assert!(s.playlists().list().is_empty());
+    assert!(s.app().browser.at_root());
+}
+
+#[test]
+fn unreadable_playlist_data_is_preserved_when_edited() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("playlists.json");
+    let contents = b"unreadable";
+    std::fs::write(&file, contents).unwrap();
+
+    let mut s = open_fixture(dir.path());
+    s.playlist_tab();
+    s.choose("新規プレイリスト");
+    s.text("In memory");
+    s.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(
+        s.app().notice.as_ref().unwrap().0,
+        "自作プレイリストを保存できませんでした"
+    );
+    drop(s);
+    assert_eq!(std::fs::read(&file).unwrap(), contents);
 }

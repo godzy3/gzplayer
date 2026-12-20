@@ -7,8 +7,11 @@ use eframe::egui::{FontData, FontDefinitions, FontFamily};
 use egui_phosphor::Variant;
 
 pub fn load() -> FontDefinitions {
+    for_system_root(env::var_os("SystemRoot").map(PathBuf::from))
+}
+
+pub(super) fn for_system_root(root: Option<PathBuf>) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    let root = env::var_os("SystemRoot").map(PathBuf::from);
     if let Some(root) = root
         && let Some(bytes) = ["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"]
             .iter()

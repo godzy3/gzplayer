@@ -6,7 +6,12 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, FontId, Id, Sense, Stroke, Ui, Vec2};
 use egui_phosphor::regular as icon;
 use gz_audio::PlayState;
+use gz_library::user_playlists::{UserPlaylists, to_m3u8};
 use gz_library::{Album, AlbumSort, LibraryIndex, TrackId, TrackSort};
+
+#[path = "playlist_ui.rs"]
+pub(super) mod playlists;
+use playlists::{NameEdit, PlaylistCommand, PlaylistRef};
 
 use super::catalog::{Catalog, Location, Sorts};
 use super::keys::Keys;
@@ -53,6 +58,9 @@ pub enum LoadState {
 pub enum BrowserAction {
     PickLibrary,
     Reveal(PathBuf),
+    SavePlaylists(Option<String>),
+    ExportPlaylist { name: String, contents: String },
+    Notice(&'static str),
 }
 
 pub struct Browser {
@@ -62,10 +70,12 @@ pub struct Browser {
     history: Vec<Page>,
     sorts: [Sorts; TABS.len()],
     pending_album: Option<(Instant, usize)>,
+    pub(super) playlists: UserPlaylists,
+    name_edit: Option<NameEdit>,
 }
 
 impl Browser {
-    pub fn new(tab: Tab) -> Self {
+    pub fn new(tab: Tab, playlists: UserPlaylists) -> Self {
         let tab = TABS.iter().position(|&(item, _)| item == tab).unwrap_or(0);
         Self {
             tab,
@@ -74,11 +84,17 @@ impl Browser {
             history: Vec::new(),
             sorts: [Sorts::default(); TABS.len()],
             pending_album: None,
+            playlists,
+            name_edit: None,
         }
     }
 
     pub fn tab(&self) -> Tab {
         TABS[self.tab].0
+    }
+
+    pub fn editing_name(&self) -> bool {
+        self.name_edit.is_some()
     }
 
     pub fn search_id() -> Id {
@@ -129,12 +145,15 @@ impl Browser {
         player: &mut Player,
     ) -> Option<BrowserAction> {
         if keys.back {
+            self.cancel_name_edit();
             self.back();
             ui.memory_mut(|memory| memory.surrender_focus(Self::search_id()));
         }
         if keys.escape {
             self.pending_album = None;
-            if self.page.query.is_empty() {
+            if self.editing_name() {
+                self.cancel_name_edit();
+            } else if self.page.query.is_empty() {
                 self.back();
                 ui.memory_mut(|memory| memory.surrender_focus(Self::search_id()));
             } else {
@@ -147,7 +166,12 @@ impl Browser {
         if !compact {
             self.tabs(ui);
         }
-        let Some(index) = index else {
+        let index = if let Some(index) = index {
+            index
+        } else if self.tab() == Tab::Playlists {
+            static EMPTY: std::sync::OnceLock<LibraryIndex> = std::sync::OnceLock::new();
+            EMPTY.get_or_init(|| LibraryIndex::build(Default::default(), &Default::default()))
+        } else {
             ui.add_space(8.0);
             if matches!(load_state, LoadState::Loading) {
                 theme::label(ui, "ライブラリを読み込んでいます…", BODY, SECONDARY);
@@ -173,14 +197,32 @@ impl Browser {
             || !self.page.query.is_empty()
             || ui.memory(|memory| memory.has_focus(Self::search_id()));
         if show_search {
+            if keys.search {
+                self.cancel_name_edit();
+            }
             self.search(ui, keys.search);
         }
         self.ensure_catalog(index);
-        if self.header(ui, index, player, !show_search) {
+        let (back, header_action) = self.header(ui, index, player, !show_search);
+        if let Some(action) = header_action {
+            return self.action(ui, index, player, action);
+        }
+        if back {
+            self.cancel_name_edit();
             self.back();
             self.ensure_catalog(index);
         }
         let catalog = self.page.catalog.as_ref()?;
+        if let Some(edit) = &self.name_edit
+            && edit.focus
+            && let Some(row) = catalog.rows.entries.iter().position(|row| match row {
+                Row::NewPlaylist => edit.target.is_none(),
+                Row::UserPlaylist(id) => edit.target == Some(*id),
+                _ => false,
+            })
+        {
+            self.page.selection.reveal(row);
+        }
         if let Some((down, shift)) = keys.move_row {
             self.pending_album = None;
             self.page.selection.move_focus(&catalog.rows, down, shift);
@@ -194,14 +236,29 @@ impl Browser {
         let clicked = ui
             .scope_builder(
                 egui::UiBuilder::new().id_salt((self.tab, &self.page.location)),
-                |ui| track_list::show(ui, index, &catalog.rows, &mut self.page.selection, playing),
+                |ui| {
+                    track_list::show(
+                        ui,
+                        index,
+                        &catalog.rows,
+                        &mut self.page.selection,
+                        playing,
+                        track_list::PlaylistRows {
+                            lists: &self.playlists,
+                            edit: self.name_edit.as_mut(),
+                            reorder: self.page.query.trim().is_empty(),
+                        },
+                    )
+                },
             )
             .inner;
         let action = clicked.or_else(|| {
-            keys.enter
-                .then_some(self.page.selection.focused)
-                .flatten()
-                .map(ListAction::Play)
+            let focused = self.page.selection.focused?;
+            if keys.delete && matches!(self.page.location, Location::UserPlaylist(_)) {
+                Some(ListAction::RemoveTracks(focused))
+            } else {
+                keys.enter.then_some(ListAction::Play(focused))
+            }
         });
         if let Some(action) = action {
             return self.action(ui, index, player, action);
@@ -247,20 +304,27 @@ impl Browser {
                     );
                 }
                 if response.on_hover_text(format!("{name}を表示")).clicked() && i != self.tab {
-                    let root = if self.history.is_empty() {
-                        std::mem::take(&mut self.page)
-                    } else {
-                        self.history.remove(0)
-                    };
-                    self.roots[self.tab] = root;
-                    self.history.clear();
-                    self.page = std::mem::take(&mut self.roots[i]);
-                    self.page.selection.restore();
-                    self.pending_album = None;
-                    self.tab = i;
+                    self.switch_tab(i);
                 }
             }
         });
+    }
+
+    fn switch_tab(&mut self, i: usize) {
+        if i != self.tab {
+            self.cancel_name_edit();
+            let root = if self.history.is_empty() {
+                std::mem::take(&mut self.page)
+            } else {
+                self.history.remove(0)
+            };
+            self.roots[self.tab] = root;
+            self.history.clear();
+            self.page = std::mem::take(&mut self.roots[i]);
+            self.page.selection.restore();
+            self.pending_album = None;
+            self.tab = i;
+        }
     }
 
     fn search(&mut self, ui: &mut Ui, focus: bool) {
@@ -314,7 +378,7 @@ impl Browser {
                         Tab::Playlists => order(
                             ui,
                             &mut prefs.playlist_name,
-                            &[(false, "iTunes の順"), (true, "名前")],
+                            &[(false, "元の順"), (true, "名前")],
                         ),
                         Tab::Cd => false,
                     }
@@ -341,24 +405,27 @@ impl Browser {
                 &self.page.location,
                 &self.page.query,
                 self.sorts[self.tab],
+                &self.playlists,
+                self.name_edit.as_ref(),
             )
         });
     }
 
     fn header(
-        &self,
+        &mut self,
         ui: &mut Ui,
         index: &LibraryIndex,
         player: &mut Player,
         search_button: bool,
-    ) -> bool {
+    ) -> (bool, Option<ListAction>) {
         if self.history.is_empty() {
-            return false;
+            return (false, None);
         }
         let Some(catalog) = &self.page.catalog else {
-            return false;
+            return (false, None);
         };
         let mut back = false;
+        let mut action = None;
         ui.horizontal(|ui| {
             back =
                 theme::icon_button(ui, icon::ARROW_LEFT, "前の一覧に戻る", 15.0, false).clicked();
@@ -394,14 +461,46 @@ impl Browser {
                         );
                     }
                 }
+            } else if let Some(list) = PlaylistRef::from_location(index, &self.page.location) {
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new((ui.available_width() - 34.0).max(0.0), 26.0),
+                    Sense::hover(),
+                );
+                if let Some(edit) = &mut self.name_edit
+                    && edit.target.map(PlaylistRef::User) == Some(list)
+                {
+                    action = edit.show(ui, rect).map(ListAction::SaveName);
+                } else {
+                    theme::paint_text(
+                        ui,
+                        rect,
+                        catalog.title.as_deref().unwrap_or("一覧"),
+                        FontId::proportional(TITLE),
+                        TEXT,
+                        false,
+                    );
+                }
+                let button =
+                    theme::icon_button(ui, icon::DOTS_THREE, "プレイリストの操作", 15.0, false);
+                button.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::accesskit::Role::Button,
+                        true,
+                        "プレイリストの操作",
+                    )
+                });
+                if let Some(command) = playlists::menu(&button, list, false) {
+                    action = Some(ListAction::Playlist(list, command));
+                }
             } else {
                 theme::label(ui, catalog.title.as_deref().unwrap_or("一覧"), TITLE, TEXT);
             }
         });
-        back
+        (back, action)
     }
 
     fn open(&mut self, location: Location) {
+        self.cancel_name_edit();
         self.pending_album = None;
         if location != self.page.location {
             let mut page = Page {
@@ -471,6 +570,20 @@ impl Browser {
                         );
                     }
                 }
+                Row::UserPlaylist(id) => {
+                    let id = *id;
+                    if matches!(action, ListAction::Open(_)) {
+                        self.open(Location::UserPlaylist(id));
+                    } else {
+                        return self.playlist_command(
+                            ui,
+                            index,
+                            player,
+                            PlaylistRef::User(id),
+                            PlaylistCommand::Play,
+                        );
+                    }
+                }
                 Row::Track { id, .. }
                     if index
                         .track(*id)
@@ -527,6 +640,178 @@ impl Browser {
                 }
             }
             ListAction::Reveal(path) => return Some(BrowserAction::Reveal(path)),
+            ListAction::CreatePlaylist => self.begin_name_edit(None, ""),
+            ListAction::SaveName(name) => {
+                let edit = self.name_edit.take()?;
+                self.page.replace_index();
+                if !name.is_empty() {
+                    if let Some(id) = edit.target {
+                        self.playlists.rename(id, &name);
+                    } else {
+                        self.playlists.create(&name);
+                    }
+                    return self.playlists_changed(ui, None);
+                }
+            }
+            ListAction::Playlist(list, command) => {
+                return self.playlist_command(ui, index, player, list, command);
+            }
+            ListAction::AddToPlaylist { row, target } => {
+                let ids = self
+                    .page
+                    .selection
+                    .targets(row)
+                    .into_iter()
+                    .filter_map(|i| {
+                        let Row::Track { id, .. } = rows.get(i)? else {
+                            return None;
+                        };
+                        let track = index.track(*id)?;
+                        (!track.persistent_id.is_empty()).then(|| track.persistent_id.clone())
+                    })
+                    .collect::<Vec<_>>();
+                if ids.is_empty() {
+                    return Some(BrowserAction::Notice("曲を識別できないため追加できません"));
+                }
+                let count = ids.len();
+                let id = if let Some(id) = target {
+                    if !self.playlists.add_tracks(id, &ids) {
+                        return Some(BrowserAction::Notice(
+                            "追加先のプレイリストが見つかりません",
+                        ));
+                    }
+                    id
+                } else {
+                    let id = self.playlists.create_from("新しいプレイリスト", ids);
+                    let name = self.playlists.get(id)?.name.clone();
+                    if let Some(tab) = TABS.iter().position(|&(tab, _)| tab == Tab::Playlists) {
+                        self.switch_tab(tab);
+                    }
+                    while !self.history.is_empty() {
+                        self.back();
+                    }
+                    self.begin_name_edit(Some(id), &name);
+                    id
+                };
+                let name = &self.playlists.get(id)?.name;
+                return self
+                    .playlists_changed(ui, Some(format!("{name} に {count} 曲を追加しました")));
+            }
+            ListAction::RemoveTracks(row) => {
+                if let Location::UserPlaylist(id) = self.page.location {
+                    let positions = self
+                        .page
+                        .selection
+                        .targets(row)
+                        .into_iter()
+                        .filter_map(|i| rows.get(i)?.position())
+                        .collect::<Vec<_>>();
+                    if !positions.is_empty() && self.playlists.remove_at(id, &positions) {
+                        return self.playlists_changed(ui, None);
+                    }
+                }
+            }
+            ListAction::MoveTrack { from, to } => {
+                if let Location::UserPlaylist(id) = self.page.location
+                    && self.page.query.trim().is_empty()
+                    && self.playlists.move_track(id, from, to)
+                {
+                    return self.playlists_changed(ui, None);
+                }
+            }
+        }
+        ui.ctx().request_repaint();
+        None
+    }
+    fn begin_name_edit(&mut self, target: Option<u64>, name: &str) {
+        self.name_edit = Some(NameEdit::new(target, name));
+        self.page.replace_index();
+    }
+
+    fn cancel_name_edit(&mut self) {
+        if self.name_edit.take().is_some() {
+            self.page.replace_index();
+        }
+    }
+
+    fn playlists_changed(&mut self, ui: &Ui, notice: Option<String>) -> Option<BrowserAction> {
+        let playlist_tab = self.tab() == Tab::Playlists;
+        for (i, root) in self.roots.iter_mut().enumerate() {
+            if TABS[i].0 == Tab::Playlists {
+                root.replace_index();
+            }
+        }
+        for page in self
+            .history
+            .iter_mut()
+            .chain(std::iter::once(&mut self.page))
+        {
+            if matches!(page.location, Location::UserPlaylist(_))
+                || playlist_tab && page.location == Location::Root
+            {
+                page.replace_index();
+            }
+        }
+        ui.ctx().request_repaint();
+        Some(BrowserAction::SavePlaylists(notice))
+    }
+
+    fn playlist_command(
+        &mut self,
+        ui: &Ui,
+        index: &LibraryIndex,
+        player: &mut Player,
+        list: PlaylistRef,
+        command: PlaylistCommand,
+    ) -> Option<BrowserAction> {
+        let name = match list {
+            PlaylistRef::User(id) => &self.playlists.get(id)?.name,
+            PlaylistRef::ITunes(i) => &index.playlists().get(i)?.name,
+        };
+        match command {
+            PlaylistCommand::Play => play_ids(
+                player,
+                index,
+                list.track_ids(index, &self.playlists).into_iter(),
+                player.queue().shuffle(),
+                false,
+            ),
+            PlaylistCommand::Rename => {
+                if let PlaylistRef::User(id) = list {
+                    let name = name.clone();
+                    self.begin_name_edit(Some(id), &name);
+                }
+            }
+            PlaylistCommand::Duplicate => {
+                let pids = list
+                    .track_ids(index, &self.playlists)
+                    .into_iter()
+                    .filter_map(|id| index.track(id))
+                    .filter(|track| !track.persistent_id.is_empty())
+                    .map(|track| track.persistent_id.clone())
+                    .collect();
+                let name = name.clone();
+                self.playlists.create_from(&name, pids);
+                return self.playlists_changed(ui, None);
+            }
+            PlaylistCommand::Export => {
+                let tracks = list.track_ids(index, &self.playlists);
+                return Some(BrowserAction::ExportPlaylist {
+                    name: name.clone(),
+                    contents: to_m3u8(tracks.into_iter().filter_map(|id| index.track(id))),
+                });
+            }
+            PlaylistCommand::Delete => {
+                if let PlaylistRef::User(id) = list
+                    && self.playlists.delete(id)
+                {
+                    self.cancel_name_edit();
+                    if self.page.location == Location::UserPlaylist(id) {
+                        self.back();
+                    }
+                    return self.playlists_changed(ui, None);
+                }
+            }
         }
         ui.ctx().request_repaint();
         None
@@ -549,6 +834,7 @@ fn order<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, choices: &[(T, &str)])
     egui::ComboBox::from_id_salt("library-sort")
         .width(108.0)
         .selected_text(selected)
+        .truncate()
         .show_ui(ui, |ui| {
             for &(item, label) in choices {
                 ui.selectable_value(value, item, label).on_hover_text(label);

@@ -6,6 +6,9 @@ use std::path::PathBuf;
 use eframe::egui::{self, Modifiers, Rect, Sense, Ui, Vec2};
 use gz_library::{AlbumIdx, LibraryIndex, TrackId};
 
+use gz_library::user_playlists::UserPlaylists;
+
+use super::browser::playlists::{NameEdit, PlaylistCommand, PlaylistRef};
 use super::theme::{self, HOVER, ROW, SELECTED, TWO_LINES};
 use crate::player::PlayItem;
 
@@ -20,6 +23,10 @@ pub enum TrackSubtitle {
 }
 
 pub enum Row {
+    UserHeading,
+    NewPlaylist,
+    UserPlaylist(u64),
+    MissingTrack(usize),
     Album(AlbumIdx),
     Artist(usize),
     Playlist {
@@ -31,6 +38,7 @@ pub enum Row {
         id: TrackId,
         numbered: bool,
         subtitle: TrackSubtitle,
+        position: Option<usize>,
     },
     Heading(String),
 }
@@ -47,8 +55,22 @@ impl Row {
         }
     }
 
+    pub fn position(&self) -> Option<usize> {
+        match self {
+            Self::Track { position, .. } => *position,
+            Self::MissingTrack(position) => Some(*position),
+            _ => None,
+        }
+    }
+
     fn selectable(&self) -> bool {
-        !matches!(self, Self::Heading(_) | Self::Playlist { folder: true, .. })
+        !matches!(
+            self,
+            Self::Heading(_)
+                | Self::UserHeading
+                | Self::NewPlaylist
+                | Self::Playlist { folder: true, .. }
+        )
     }
 }
 
@@ -139,6 +161,11 @@ impl Selection {
         self.focused = Some(row);
     }
 
+    pub fn reveal(&mut self, row: usize) {
+        self.focused = Some(row);
+        self.reveal_focus = true;
+    }
+
     pub fn move_focus(&mut self, rows: &Rows, down: bool, shift: bool) {
         let entries = &rows.entries;
         let next = if down {
@@ -170,6 +197,18 @@ pub enum ListAction {
     OpenAlbum(TrackId),
     OpenArtist(TrackId),
     Reveal(PathBuf),
+    CreatePlaylist,
+    SaveName(String),
+    Playlist(PlaylistRef, PlaylistCommand),
+    AddToPlaylist { row: usize, target: Option<u64> },
+    RemoveTracks(usize),
+    MoveTrack { from: usize, to: usize },
+}
+
+pub struct PlaylistRows<'a> {
+    pub lists: &'a UserPlaylists,
+    pub edit: Option<&'a mut NameEdit>,
+    pub reorder: bool,
 }
 
 pub fn show(
@@ -178,6 +217,7 @@ pub fn show(
     rows: &Rows,
     selection: &mut Selection,
     playing: Option<&PlayItem>,
+    mut playlists: PlaylistRows<'_>,
 ) -> Option<ListAction> {
     let height = ui.available_height().max(0.0);
     let playing = playing
@@ -205,6 +245,7 @@ pub fn show(
         let width = ui.available_width();
         let first = rows.ends.partition_point(|&end| end <= viewport.min.y);
         let mut action = None;
+        let mut insertion_line = None;
         for i in first..rows.entries.len() {
             let start = rows.top(i);
             if start >= viewport.max.y {
@@ -213,10 +254,25 @@ pub fn show(
             let row = &rows.entries[i];
             let rect =
                 Rect::from_min_size(min + Vec2::new(0.0, start), Vec2::new(width, row.height()));
+            if let Some(edit) = playlists.edit.as_deref_mut()
+                && match row {
+                    Row::UserPlaylist(id) => edit.target == Some(*id),
+                    Row::NewPlaylist => edit.target.is_none(),
+                    _ => false,
+                }
+            {
+                if let Some(name) = edit.show(ui, rect.shrink2(Vec2::new(6.0, 1.0))) {
+                    action = Some(ListAction::SaveName(name));
+                }
+                continue;
+            }
+            let position = row.position().filter(|_| playlists.reorder);
             let response = ui.interact(
                 rect,
                 ui.scope_id().with(i),
-                if row.selectable() {
+                if position.is_some() {
+                    Sense::click_and_drag()
+                } else if row.selectable() {
                     Sense::click()
                 } else {
                     Sense::hover()
@@ -227,7 +283,10 @@ pub fn show(
                 selection.select(i, modifiers, &rows.entries);
                 if response.double_clicked() {
                     action = Some(ListAction::Play(i));
-                } else if !modifiers.ctrl && !modifiers.shift && !matches!(row, Row::Track { .. }) {
+                } else if !modifiers.ctrl
+                    && !modifiers.shift
+                    && !matches!(row, Row::Track { .. } | Row::MissingTrack(_))
+                {
                     action = Some(ListAction::Open(i));
                 }
             }
@@ -242,9 +301,32 @@ pub fn show(
                 };
                 ui.painter().rect_filled(rect, theme::RADIUS, fill);
             }
-            if let Some(next) = paint_row(ui, index, row, response, i, playing) {
+            if let Some(position) = position {
+                if response.drag_started_by(egui::PointerButton::Primary) {
+                    egui::DragAndDrop::set_payload(ui.ctx(), position);
+                }
+                if let Some(pointer) = ui.input(|input| input.pointer.interact_pos())
+                    && response.dnd_hover_payload::<usize>().is_some()
+                {
+                    let before = pointer.y < rect.center().y;
+                    let boundary = position + usize::from(!before);
+                    let y = if before { rect.top() } else { rect.bottom() };
+                    insertion_line = Some((rect.x_range(), y));
+                    if let Some(from) = response.dnd_release_payload::<usize>() {
+                        let to = boundary - usize::from(*from < boundary);
+                        if *from != to {
+                            action = Some(ListAction::MoveTrack { from: *from, to });
+                        }
+                    }
+                }
+            }
+            if let Some(next) = paint_row(ui, index, row, response, i, playing, playlists.lists) {
                 action = Some(next);
             }
+        }
+        if let Some((range, y)) = insertion_line {
+            ui.painter()
+                .hline(range, y, egui::Stroke::new(2.0, theme::ACCENT));
         }
         action
     });
