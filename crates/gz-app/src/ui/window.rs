@@ -9,7 +9,13 @@ use super::mini;
 const MIN_NORMAL: Vec2 = vec2(300.0, 200.0);
 
 pub fn viewport(state: &AppState, settings: &Settings) -> ViewportBuilder {
-    let viewport = ViewportBuilder::default().with_window_level(level(state.mini_mode, settings));
+    let mut viewport =
+        ViewportBuilder::default().with_window_level(level(state.mini_mode, settings));
+    // 窓とタスクバーのアイコン。exe のアイコンは build.rs で埋め込む。
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon256.png"))
+    {
+        viewport = viewport.with_icon(icon);
+    }
     if state.mini_mode {
         viewport
             .with_inner_size(mini::SIZE)
